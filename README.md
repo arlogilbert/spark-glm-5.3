@@ -1,4 +1,4 @@
-# spark-glm-5.3
+# DGX Spark 4x - GLM 5.3 Full
 
 Prefill patches and launch settings for GLM-5.3 (753B, 4-bit EXLR8 weights) on four NVIDIA DGX Spark (GB10) boxes,
 served by [gr8](https://github.com/kindlingai/gr8) `v1.5.0` at tensor parallelism 4.
