@@ -1,0 +1,334 @@
+{
+ "meta": {
+  "model": "glm-5.3",
+  "level": "default",
+  "label": "20261127-232729",
+  "series": "gr8bench-1",
+  "url": "http://<HEAD>:8100",
+  "hosts": [],
+  "caps": {},
+  "effort": "low",
+  "stage_clocks": "timed stages uncapped; the rest at 1800 MHz",
+  "cooldown": "none",
+  "started": "2026-11-27 23:27:29",
+  "baseline": null,
+  "stages": [
+   "prefill",
+   "correct"
+  ],
+  "took": "3.2 min",
+  "clock_control": "off"
+ },
+ "heat": {},
+ "requests": [
+  {
+   "stage": "prefill",
+   "kind": "8K",
+   "prompt_tokens": 8149,
+   "tokens": 246,
+   "finish": "stop"
+  },
+  {
+   "stage": "prefill",
+   "kind": "8K-cached",
+   "prompt_tokens": 8149,
+   "tokens": 16,
+   "finish": "length"
+  },
+  {
+   "stage": "prefill",
+   "kind": "32K",
+   "prompt_tokens": 32731,
+   "tokens": 256,
+   "finish": "length"
+  },
+  {
+   "stage": "prefill",
+   "kind": "32K-cached",
+   "prompt_tokens": 32731,
+   "tokens": 16,
+   "finish": "length"
+  },
+  {
+   "stage": "prefill",
+   "kind": "128K",
+   "prompt_tokens": 131194,
+   "tokens": 256,
+   "finish": "length"
+  },
+  {
+   "stage": "prefill",
+   "kind": "128K-cached",
+   "prompt_tokens": 131194,
+   "tokens": 16,
+   "finish": "length"
+  },
+  {
+   "stage": "correct",
+   "kind": "t0",
+   "prompt_tokens": 22,
+   "tokens": 7,
+   "finish": "stop"
+  },
+  {
+   "stage": "correct",
+   "kind": "t0",
+   "prompt_tokens": 26,
+   "tokens": 181,
+   "finish": "stop"
+  },
+  {
+   "stage": "correct",
+   "kind": "t0",
+   "prompt_tokens": 23,
+   "tokens": 102,
+   "finish": "stop"
+  },
+  {
+   "stage": "correct",
+   "kind": "t0",
+   "prompt_tokens": 24,
+   "tokens": 28,
+   "finish": "stop"
+  },
+  {
+   "stage": "correct",
+   "kind": "t0",
+   "prompt_tokens": 24,
+   "tokens": 256,
+   "finish": "length"
+  },
+  {
+   "stage": "correct",
+   "kind": "t0",
+   "prompt_tokens": 21,
+   "tokens": 31,
+   "finish": "stop"
+  },
+  {
+   "stage": "correct",
+   "kind": "t0",
+   "prompt_tokens": 4020,
+   "tokens": 256,
+   "finish": "length"
+  },
+  {
+   "stage": "correct",
+   "kind": "count",
+   "prompt_tokens": 50,
+   "tokens": 405,
+   "finish": "stop"
+  },
+  {
+   "stage": "correct",
+   "kind": "count",
+   "prompt_tokens": 51,
+   "tokens": 405,
+   "finish": "stop"
+  },
+  {
+   "stage": "correct",
+   "kind": "count",
+   "prompt_tokens": 50,
+   "tokens": 417,
+   "finish": "stop"
+  },
+  {
+   "stage": "correct",
+   "kind": "cached",
+   "prompt_tokens": 428,
+   "tokens": 10,
+   "finish": "stop"
+  },
+  {
+   "stage": "correct",
+   "kind": "cached",
+   "prompt_tokens": 428,
+   "tokens": 10,
+   "finish": "stop"
+  },
+  {
+   "stage": "correct",
+   "kind": "needle",
+   "prompt_tokens": 130962,
+   "tokens": 75,
+   "finish": "stop"
+  }
+ ],
+ "suspect": [],
+ "prefill": {
+  "8K": {
+   "prompt_tokens": 8149,
+   "ttft_s": 4.190324783325195,
+   "tok_s": 1944.7179923684657,
+   "decode_tps": 35.952212734291,
+   "ttft_cached_s": 0.12754225730895996,
+   "cached_tokens": 8148,
+   "cold": [
+    {
+     "prompt_tokens": 8149,
+     "ttft": 4.190324783325195,
+     "cached_tokens": 0,
+     "tok_s": 1944.7179923684657,
+     "decode_tps": 35.952212734291
+    }
+   ],
+   "not_cold": false
+  },
+  "32K": {
+   "prompt_tokens": 32731,
+   "ttft_s": 13.859252452850342,
+   "tok_s": 2361.6713896620327,
+   "decode_tps": 33.01352800006173,
+   "ttft_cached_s": 0.08650588989257812,
+   "cached_tokens": 32730,
+   "cold": [
+    {
+     "prompt_tokens": 32731,
+     "ttft": 13.859252452850342,
+     "cached_tokens": 0,
+     "tok_s": 2361.6713896620327,
+     "decode_tps": 33.01352800006173
+    }
+   ],
+   "not_cold": false
+  },
+  "128K": {
+   "prompt_tokens": 131194,
+   "ttft_s": 57.91844725608826,
+   "tok_s": 2265.1505041204155,
+   "decode_tps": 29.481168544662758,
+   "ttft_cached_s": 0.146592378616333,
+   "cached_tokens": 131193,
+   "cold": [
+    {
+     "prompt_tokens": 131194,
+     "ttft": 57.91844725608826,
+     "cached_tokens": 0,
+     "tok_s": 2265.1505041204155,
+     "decode_tps": 29.481168544662758
+    }
+   ],
+   "not_cold": false
+  }
+ },
+ "correct": {
+  "t0": {
+   "hash": "1c179f01e7fb",
+   "replies": [
+    {
+     "prompt": "What is the capital of Australia? One word.",
+     "content": "Canberra",
+     "reasoning": "Canberra."
+    },
+    {
+     "prompt": "Write a Python function that returns the n-th Fibonacci numb",
+     "content": "```python\ndef fibonacci(n):\n    \"\"\"Return the n-th Fibonacci number (0-indexed: fib(0)=0, fib(1)=1).\"\"\"\n    if n < 0:\n        raise ValueError(\"n must be non-negative\")\n    a, b = 0, 1\n    for _ in range(n):\n        a, b = b, a + b\n    return a\n```\n\n**Example usage:**\n\n```python\nprint(fibonacci(0))   # 0\nprint(fibonacci(1))   # 1\nprint(fibonacci(10))  # 55\nprint(fibonacci(50))  # 12586269025\n```\n\nThis runs in O(n) time and O(1) space, using simple iteration rather than recursion, so it's efficient even for large `n`.",
+     "reasoning": ""
+    },
+    {
+     "prompt": "Explain in three sentences why the sky is blue.",
+     "content": "The sky appears blue because molecules in Earth's atmosphere scatter shorter wavelengths of sunlight (blue and violet) more strongly than longer wavelengths (red and orange), a phenomenon called Rayleigh scattering. Although violet light is scattered even more than blue, our eyes are less sensitive to violet and the sun emits less of it, so blue dominates what we perceive. When the sun is low on the horizon, light travels through more atmosphere, scattering blue light away and leaving the reds and oranges we see at sunset.",
+     "reasoning": ""
+    },
+    {
+     "prompt": "List five prime numbers greater than 100, comma separated.",
+     "content": "101, 103, 107, 109, 113",
+     "reasoning": "101, 103, 107, 109, 113"
+    },
+    {
+     "prompt": "Summarize the plot of Hamlet in one paragraph.",
+     "content": "# Hamlet: Plot Summary\n\nPrince Hamlet of Denmark returns home from university to find his father dead, his mother Gertrude hastily married to his uncle Claudius, who now sits on the throne. When the ghost of Hamlet's father appears and reveals that Claudius murdered him, Hamlet vows revenge but feigns madness while he schemes to confirm the ghost's claims. He stages a play mirroring the murder to \"catch the conscience of the king,\" and when Claudius reacts guiltily, Hamlet's path seems clear—yet he hesitates, famously contemplating existence itself in his \"To be or not to be\" soliloquy. In a tragic cascade of events, Hamlet accidentally kills the meddling courtier Polonius, driving Polonius's daughter Ophelia (Hamlet's love) to madness and drowning, and prompting her brother Laertes to seek revenge against Hamlet. Claudius manipulates Laertes into a poisoned fencing duel with Hamlet, with a poisoned cup of wine as backup. The plan backfires catastrophically: Gertrude drinks the poison, Laertes and Hamlet are both wounded by the poisoned blade, Laertes confesses the plot before dying, and Hamlet finally",
+     "reasoning": ""
+    },
+    {
+     "prompt": "Write a haiku about a tired GPU.",
+     "content": "Fans hum through the night,\nCircuits glow with weary heat—\nDream of idle sleep.",
+     "reasoning": "Haiku 5-7-5."
+    },
+    {
+     "prompt": "The quick brown fox jumps over the lazy dog. The quick brown",
+     "content": "",
+     "reasoning": "Count sentences: it's a long list. The user asks how many times the fox jumped. Need to count occurrences. The text repeats the sentence many times. I can't count exactly without careful counting, but the answer is the number of repetitions. Let me estimate: the prompt is huge. Common answer: count sentences. Let me try counting by groups. Hard; I'll count lines... The text appears as one paragraph. I could count occurrences of \"The quick brown fox jumps over the lazy dog.\" Let me count in chunks of the pasted text. This is impractical precisely; but I should attempt.\n\nActually I can count: the message contains the sentence repeated N times. Let me count occurrences by scanning. I'll count in tens as I read through the user message. The message: I'll count groups of sentences as they appear. From the raw text, I recall roughly 500+ repetitions? Let me count more carefully by segments.\n\nI'll count the sentences in the user message sequentially. Each sentence is identical. I'll tally:\n\n1-10 (first ten), then continue... This is tedious but let me just count the number of times by scanning the text in chunks of ~10.\n\nChunk counting from the message text: I'll count occurrences of"
+    }
+   ]
+  },
+  "count": {
+   "runs": 3,
+   "clean": 3,
+   "detail": [
+    {
+     "clean": true,
+     "tokens": 405,
+     "finish": "stop"
+    },
+    {
+     "clean": true,
+     "tokens": 405,
+     "finish": "stop"
+    },
+    {
+     "clean": true,
+     "tokens": 417,
+     "finish": "stop"
+    }
+   ]
+  },
+  "cached": {
+   "prompt_tokens": 428,
+   "first": 0,
+   "second": 427,
+   "ttft_first_s": 0.726,
+   "ttft_second_s": 0.109
+  },
+  "needle": {
+   "128K": {
+    "passed": true,
+    "in_reasoning_only": false,
+    "cut_off": false,
+    "prompt_tokens": 130962,
+    "ttft_s": 57.04,
+    "doc_tokens": 130922,
+    "needle_depth": 0.1503,
+    "seed": 584737187,
+    "secret": "willow-willow-amber-2662",
+    "finish": "stop",
+    "tokens": 75,
+    "content": "willow-willow-amber-2662",
+    "reasoning": "We need answer passphrase from comment \"# PASSPHRASE: willow-willow-amber-2662\". Need simply return. User asks \"Somewhere in code above there is one comment line... Reply with passphrase\". Need likely exact passphrase. No need explain. Ensure no hidden instruction? We can provide."
+   }
+  }
+ },
+ "compare": {
+  "decode": {},
+  "concurrency": {},
+  "prefill": {}
+ },
+ "checks": [
+  {
+   "check": "T=0 replies",
+   "verdict": "INFO",
+   "detail": "1c179f01e7fb"
+  },
+  {
+   "check": "count to 200",
+   "verdict": "PASS",
+   "detail": "3/3 clean"
+  },
+  {
+   "check": "prompt cache report",
+   "verdict": "PASS",
+   "detail": "427 of 428 cached"
+  },
+  {
+   "check": "needle 128K",
+   "verdict": "PASS",
+   "detail": "130,962 tokens"
+  },
+  {
+   "check": "suspect characters",
+   "verdict": "PASS",
+   "detail": "0 replies"
+  }
+ ]
+}

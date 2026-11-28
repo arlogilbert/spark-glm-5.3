@@ -1,0 +1,49 @@
+# Stock gr8 v1.5.0 image with the patched engine binary mounted over the shipped one.
+# Paths come from .env (see env.example). Run on every box.
+name: glm53-v150-4x-spark
+services:
+  gr8:
+    image: ghcr.io/kindlingai/gr8:v1.5.0@sha256:6d40ab08ad3de8c51571b6ab55ea20df5865e7e2adee0c3be259b5b814f50c16
+    container_name: glm53-v150-4x-spark
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      - GR8_WORK_DIR=/var/lib/gr8/home
+      - MODEL_CACHE=/var/lib/gr8/cache
+      - PY=/usr/bin/python3
+      - FRONT_BIN=/opt/gr8/bin/g6front-rs
+    network_mode: host
+    pid: host
+    devices:
+      - /dev/infiniband:/dev/infiniband
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    ulimits:
+      memlock: -1
+      core: 0
+    cap_drop: [ALL]
+    cap_add: [IPC_LOCK]
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp:size=1g,mode=1777
+    oom_score_adj: 1000
+    init: true
+    stop_grace_period: 30s
+    volumes:
+      - ${GR8_CACHE_DIR}:/var/lib/gr8/cache
+      - ${GR8_HOME_DIR}:/var/lib/gr8/home            # put the five configs/pf/*.txt files here
+      - ${G6M4_INT4_PATCHED}:/opt/gr8/bin/g6m4-int4:ro
+    healthcheck:
+      test: ["CMD-SHELL", "exec /opt/gr8/gr8 glm53 health"]
+      interval: 30s
+      timeout: 5s
+      start_period: 60m
+    restart: "no"

@@ -1,0 +1,1122 @@
+diff --git a/engine/attn/prefill-index-team-rows.cuh b/engine/attn/prefill-index-team-rows.cuh
+index d1b659f..236c9dd 100644
+--- a/engine/attn/prefill-index-team-rows.cuh
++++ b/engine/attn/prefill-index-team-rows.cuh
+@@ -15,6 +15,37 @@ static bool index_rows_bounds(const G6AttnBinding* b,const G6AttnStep* step){
+     return step->context>0&&step->context<=b->capacity&&step->rows<=step->context&&
+         step->positions&&b->args.block_table&&b->args.error;
+ }
++inline int pf_idx_stride_cfg(){
++    static int cached=-1;
++    if(cached<0){
++        cached=1;
++        if(FILE* fp=fopen("/var/lib/gr8/home/pf_idx_stride.txt","r")){
++            int x=1; if(fscanf(fp,"%d",&x)==1&&(x==1||x==2||x==4||x==8))cached=x;
++            fclose(fp);
++        }
++        fprintf(stderr,"# g6a_idx: PF_IDX_STRIDE=%d\n",cached);
++    }
++    return cached;
++}
++__global__ void gather_idx_stride(int n,int n_sub,int stride,int start,const int* pos_in,int* pos_out,
++                                  const half* iq_in,half* iq_out,const float* w_in,float* w_out){
++    const int r_sub=blockIdx.x;
++    if(r_sub>=n_sub)return;
++    const int src_r=min(r_sub*stride+stride-1,n-1);
++    if(threadIdx.x==0)pos_out[r_sub]=pos_in[start+src_r];
++    if(threadIdx.x<32)w_out[(int64_t)r_sub*32+threadIdx.x]=w_in[(int64_t)src_r*32+threadIdx.x];
++    const uint4* s4=reinterpret_cast<const uint4*>(iq_in+(int64_t)src_r*32*128);
++    uint4* d4=reinterpret_cast<uint4*>(iq_out+(int64_t)r_sub*32*128);
++    for(int i=threadIdx.x;i<512;i+=256)d4[i]=s4[i];
++}
++__global__ void expand_idx_stride(int n,int n_sub,int stride,const int* src_ids,int* dst_ids){
++    const int r=blockIdx.x;
++    if(r>=n)return;
++    const int r_sub=min(r/stride,n_sub-1);
++    const uint4* s4=reinterpret_cast<const uint4*>(src_ids+(int64_t)r_sub*ga::TOP);
++    uint4* d4=reinterpret_cast<uint4*>(dst_ids+(int64_t)r*ga::TOP);
++    for(int i=threadIdx.x;i<ga::TOP/4;i+=256)d4[i]=s4[i];
++}
+ }
+ extern "C" int g6a_bind_index_append(G6AttnBinding* b,const G6AttnStep* step,void* s){
+     if(!gp::index_rows_shape(b,step))return int(cudaErrorInvalidValue);
+@@ -58,6 +89,25 @@ extern "C" int g6a_bind_prefill_index_rows(G6AttnPrefill* p,G6AttnBinding* b,
+     }
+     for(int start=0;start<a.rows;start+=p->R){int n=std::min(p->R,a.rows-start);
+         ga::prep_index<<<dim3(n,32),128,0,st>>>(a,start,w.iq,w.weights);
++        const int stride=(use_e4_mma&&a.context>=4096&&n>=64)?gp::pf_idx_stride_cfg():1;
++        if(stride>1){
++            const int n_sub=(n+stride-1)/stride;
++            static int* pos_sub=nullptr;
++            if(!pos_sub){auto e=cudaMalloc(&pos_sub,4096*sizeof(int));if(e!=cudaSuccess)return int(e);}
++            half* iq_tmp=reinterpret_cast<half*>(w.si);
++            float* w_tmp=reinterpret_cast<float*>(iq_tmp+(int64_t)n_sub*32*128);
++            gp::gather_idx_stride<<<n_sub,256,0,st>>>(n,n_sub,stride,start,a.positions,pos_sub,w.iq,iq_tmp,w.weights,w_tmp);
++            cudaMemcpyAsync(w.iq,iq_tmp,(size_t)n_sub*32*128*sizeof(half),cudaMemcpyDeviceToDevice,st);
++            cudaMemcpyAsync(w.weights,w_tmp,(size_t)n_sub*32*sizeof(float),cudaMemcpyDeviceToDevice,st);
++            G6Attn a_sub=a; a_sub.positions=pos_sub; a_sub.indices=a.indices+(int64_t)start*ga::TOP;
++            auto e=pf_attn_opt::launch_idx_n64_e4m3(a_sub,0,n_sub,w.iq,w.weights,reinterpret_cast<uint8_t*>(p->ikey),p->kscale,w.si,st);
++            if(e!=cudaSuccess)return int(e);
++            e=pf_attn_opt::select_prefill(a_sub,w,0,n_sub,st);
++            if(e!=cudaSuccess)return int(e);
++            cudaMemcpyAsync(w.si,a_sub.indices,(size_t)n_sub*ga::TOP*sizeof(int),cudaMemcpyDeviceToDevice,st);
++            gp::expand_idx_stride<<<n,256,0,st>>>(n,n_sub,stride,reinterpret_cast<const int*>(w.si),a_sub.indices);
++            continue;
++        }
+ #if defined(PF_ISGRT) && PF_ISGRT
+         const bool clean=!opt&&gp::isg_clean(a);
+         if(use_e4_mma){auto e=pf_attn_opt::launch_idx_n64_e4m3(a,start,n,w.iq,w.weights,reinterpret_cast<uint8_t*>(p->ikey),p->kscale,w.si,st);if(e!=cudaSuccess)return int(e);}
+diff --git a/engine/attn/prefill-opt.cuh b/engine/attn/prefill-opt.cuh
+index 978ed81..7b046f2 100644
+--- a/engine/attn/prefill-opt.cuh
++++ b/engine/attn/prefill-opt.cuh
+@@ -773,6 +773,73 @@ __global__ void __launch_bounds__(256) prepass_opt(
+     nf = __any_sync(0xffffffffu, nf);
+     if (lane == 0) bad[key] = (uint8_t)nf;
+ }
++
++// 4b. Vectorized INT4 KV -> FP8 E4M3 [576] table + float2 (scale_nope, scale_rope) prepass
++template<bool FOLD = false>
++__global__ void __launch_bounds__(256) prepass_opt_e4m3(
++    const uint8_t* __restrict__ records, uint8_t* __restrict__ table_e4,
++    float2* __restrict__ k_scale, uint8_t* __restrict__ bad, int tokens)
++{
++    __shared__ uint8_t sm_q[8][256];
++    __shared__ half sm_sc[8][16];
++    __shared__ uint8_t sm_out[8][512];
++
++    const int w = threadIdx.x >> 5, lane = threadIdx.x & 31;
++    const int key = blockIdx.x * 8 + w;
++    if (key >= tokens) return;
++    const uint8_t* p = records + (int64_t)key * g6kv::ROW;
++    uint8_t* row = table_e4 + (int64_t)key * 576;
++
++    reinterpret_cast<uint2*>(sm_q[w])[lane] = reinterpret_cast<const uint2*>(p)[lane];
++    if (lane < 16) sm_sc[w][lane] = reinterpret_cast<const half*>(p + g6kv::SCALE_OFF)[lane];
++    __syncwarp();
++
++    float x[16];
++    const int byte_off = lane >> 1;
++    const int nib_sh = (lane & 1) * 4;
++    #pragma unroll
++    for (int k = 0; k < 16; ++k) {
++        const uint8_t b = sm_q[w][byte_off + 16 * k];
++        x[k] = (float)(((b >> nib_sh) & 15) - 8) * __half2float(sm_sc[w][k]);
++    }
++    if constexpr (!FOLD) ga::fwht16(x, lane);
++
++    bool nf = false;
++    float am = 0.f;
++    #pragma unroll
++    for (int k = 0; k < 16; ++k) {
++        if constexpr (!FOLD) x[k] *= ga::HSCALE;
++        nf |= !isfinite(x[k]);
++        am = fmaxf(am, fabsf(x[k]));
++    }
++    #pragma unroll
++    for (int o = 16; o > 0; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
++    const float sn = (am > 0.f && isfinite(am)) ? (am / 448.f) : 1.f;
++    const float inv_sn = (am > 0.f && isfinite(am)) ? (448.f / am) : 0.f;
++    #pragma unroll
++    for (int k = 0; k < 16; k += 2) {
++        const uint32_t e2 = f2_e4m3x2_idx(x[k] * inv_sn, x[k + 1] * inv_sn);
++        sm_out[w][lane + 32 * k] = (uint8_t)(e2 & 0xffu);
++        sm_out[w][lane + 32 * (k + 1)] = (uint8_t)((e2 >> 8) & 0xffu);
++    }
++    __syncwarp();
++
++    reinterpret_cast<uint4*>(row)[lane] = reinterpret_cast<const uint4*>(sm_out[w])[lane];
++
++    const __nv_bfloat162 b2 = reinterpret_cast<const __nv_bfloat162*>(p + g6kv::ROPE_OFF)[lane];
++    const float r0 = __bfloat162float(b2.x);
++    const float r1 = __bfloat162float(b2.y);
++    nf |= !isfinite(r0) | !isfinite(r1);
++    float amr = fmaxf(fabsf(r0), fabsf(r1));
++    #pragma unroll
++    for (int o = 16; o > 0; o >>= 1) amr = fmaxf(amr, __shfl_xor_sync(0xffffffffu, amr, o));
++    const float sr = (amr > 0.f && isfinite(amr)) ? (amr / 448.f) : 1.f;
++    const float inv_sr = (amr > 0.f && isfinite(amr)) ? (448.f / amr) : 0.f;
++    reinterpret_cast<uint16_t*>(row + 512)[lane] = (uint16_t)f2_e4m3x2_idx(r0 * inv_sr, r1 * inv_sr);
++
++    nf = __any_sync(0xffffffffu, nf);
++    if (lane == 0) { bad[key] = (uint8_t)nf; k_scale[key] = make_float2(sn, sr); }
++}
+ #endif
+ 
+ } // namespace pf_attn_opt
+diff --git a/engine/attn/prefill-qo-b.cuh b/engine/attn/prefill-qo-b.cuh
+index cb8a243..cec198b 100644
+--- a/engine/attn/prefill-qo-b.cuh
++++ b/engine/attn/prefill-qo-b.cuh
+@@ -397,6 +397,297 @@ template<bool SPLIT>inline cudaError_t run_half(const HalfArgs& a,cudaStream_t s
+     core_b_half<SPLIT><<<a.rows*((a.heads+31)/32),THREADS,sizeof(Shared),stream>>>(a);
+     return cudaGetLastError();
+ }
++
++// FP8 E4M3 QK + PV variant (SM121a mma.m16n8k32.e4m3, 2 CTAs/SM in <= 50,688 B smem).
++constexpr int CHUNKS16_E4 = WIDTH / 16;             // 36 16-B chunks per 576-byte E4M3 key row
++constexpr int PER_HALF_E4 = HALF * CHUNKS16_E4;     // 576 16-B copies per 16-key stage
++constexpr int SLOTS_E4 = 2;                         // 41.4 KB smem -> guaranteed 2 co-resident CTAs/SM on SM121a
++struct HalfE4Args {
++    const half* __restrict__ q;          // [M,H,576] FP16
++    const uint8_t* __restrict__ table;   // [T,576] E4M3 key view
++    const float2* __restrict__ k_scale;  // [T] {scale_nope, scale_rope}
++    const uint8_t* __restrict__ bad;     // [T]
++    const int* __restrict__ ids;         // [M,2048]
++    const int* __restrict__ positions;   // [M]
++    half* __restrict__ context;          // [M,H,512] FP16
++    unsigned* error;
++    int rows, heads, tokens, max_top;
++};
++struct alignas(16) SharedE4 {
++    // Split nope [512 B = 32 chunks, 32%8==0 -> 8-way XOR bank-conflict-free] and rope [64 B = 4 chunks].
++    uint8_t q_n[HEADS * VALUE], q_r[HEADS * 64];
++    uint8_t k_n[SLOTS_E4 * HALF * VALUE], k_r[SLOTS_E4 * HALF * 64];
++    float2 q_scale[HEADS];
++    union {
++        float score[HEADS * KEYS];
++        struct { uint8_t p[HEADS * KEYS]; float p_scale[HEADS], alpha[HEADS], denominator[HEADS]; } pv;
++    } u;
++    int kid[SLOTS_E4 * HALF], last[8], end;
++};
++static_assert(sizeof(SharedE4) <= 49152, "2-CTA/SM shared memory limit");
++__device__ __forceinline__ uint32_t sw_n(int r, int ch) { return uint32_t(r * 32 + (ch ^ (r & 7))) * 16u; }
++__device__ __forceinline__ uint32_t sw_r(int r, int ch) { return uint32_t(r * 4 + (ch ^ (r & 3))) * 16u; }
++__device__ __forceinline__ void mma_e4(float* c, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1) {
++    asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
++        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
++        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
++}
++__device__ __forceinline__ uint32_t cvt_f4_e4(float a, float b, float c, float d) {
++    uint32_t lo, hi;
++    asm("{ .reg .b16 t; cvt.rn.satfinite.e4m3x2.f32 t, %2, %1; cvt.u32.u16 %0, t; }" : "=r"(lo) : "f"(a), "f"(b));
++    asm("{ .reg .b16 t; cvt.rn.satfinite.e4m3x2.f32 t, %2, %1; cvt.u32.u16 %0, t; }" : "=r"(hi) : "f"(c), "f"(d));
++    return lo | (hi << 16);
++}
++__global__ __launch_bounds__(THREADS, 2) void core_b_e4m3_half(HalfE4Args a) {
++    extern __shared__ __align__(16) unsigned char storage[];
++    SharedE4& s = *reinterpret_cast<SharedE4*>(storage);
++    const int groups = (a.heads + 31) / 32, row = blockIdx.x / groups, h0 = (blockIdx.x % groups) * 32;
++    const int t = threadIdx.x, w = t / 32, l = t % 32, g = l / 4, c = l % 4, hm = (w / 4) * 16, kb = (w % 4) * 8;
++    const int position = a.positions[row];
++    unsigned err = 0;
++    // Load & quantize Q [32, 576] FP16 -> s.q_n [32, 512] + s.q_r [32, 64] E4M3 (8 threads per head).
++    {
++        const int qh = t >> 3, ql = t & 7;
++        const bool valid_h = (h0 + qh) < a.heads;
++        const half* qsrc = valid_h ? (a.q + ((int64_t)row * a.heads + h0 + qh) * WIDTH) : nullptr;
++        float am_n = 0.f;
++        #pragma unroll
++        for (int k = 0; k < 8; ++k) {
++            uint4 v = valid_h ? *reinterpret_cast<const uint4*>(qsrc + ql * 64 + k * 8) : make_uint4(0, 0, 0, 0);
++            const half* e = reinterpret_cast<const half*>(&v);
++            #pragma unroll
++            for (int j = 0; j < 8; ++j) {
++                float fv = __half2float(e[j]);
++                if (!isfinite(fv)) err |= 4u;
++                am_n = fmaxf(am_n, fabsf(fv));
++            }
++        }
++        for (int d = 4; d; d >>= 1) am_n = fmaxf(am_n, __shfl_xor_sync(0xffffffffu, am_n, d, 8));
++        const float qsn = (am_n > 0.f && isfinite(am_n)) ? (am_n / 448.f) : 1.f;
++        const float inv_qsn = (am_n > 0.f && isfinite(am_n)) ? (448.f / am_n) : 0.f;
++        #pragma unroll
++        for (int cc = 0; cc < 4; ++cc) {
++            uint4 v0 = valid_h ? *reinterpret_cast<const uint4*>(qsrc + ql * 64 + cc * 16) : make_uint4(0, 0, 0, 0);
++            uint4 v1 = valid_h ? *reinterpret_cast<const uint4*>(qsrc + ql * 64 + cc * 16 + 8) : make_uint4(0, 0, 0, 0);
++            const half* e0 = reinterpret_cast<const half*>(&v0);
++            const half* e1 = reinterpret_cast<const half*>(&v1);
++            uint4 out4;
++            out4.x = cvt_f4_e4(__half2float(e0[0])*inv_qsn, __half2float(e0[1])*inv_qsn, __half2float(e0[2])*inv_qsn, __half2float(e0[3])*inv_qsn);
++            out4.y = cvt_f4_e4(__half2float(e0[4])*inv_qsn, __half2float(e0[5])*inv_qsn, __half2float(e0[6])*inv_qsn, __half2float(e0[7])*inv_qsn);
++            out4.z = cvt_f4_e4(__half2float(e1[0])*inv_qsn, __half2float(e1[1])*inv_qsn, __half2float(e1[2])*inv_qsn, __half2float(e1[3])*inv_qsn);
++            out4.w = cvt_f4_e4(__half2float(e1[4])*inv_qsn, __half2float(e1[5])*inv_qsn, __half2float(e1[6])*inv_qsn, __half2float(e1[7])*inv_qsn);
++            *reinterpret_cast<uint4*>(s.q_n + sw_n(qh, ql * 4 + cc)) = out4;
++        }
++        float qr[8];
++        float am_r = 0.f;
++        {
++            uint4 v = valid_h ? *reinterpret_cast<const uint4*>(qsrc + 512 + ql * 8) : make_uint4(0, 0, 0, 0);
++            const half* e = reinterpret_cast<const half*>(&v);
++            #pragma unroll
++            for (int j = 0; j < 8; ++j) {
++                float fv = __half2float(e[j]);
++                if (!isfinite(fv)) err |= 4u;
++                qr[j] = fv;
++                am_r = fmaxf(am_r, fabsf(fv));
++            }
++        }
++        for (int d = 4; d; d >>= 1) am_r = fmaxf(am_r, __shfl_xor_sync(0xffffffffu, am_r, d, 8));
++        const float qsr = (am_r > 0.f && isfinite(am_r)) ? (am_r / 448.f) : 1.f;
++        const float inv_qsr = (am_r > 0.f && isfinite(am_r)) ? (448.f / am_r) : 0.f;
++        uint2 out2;
++        out2.x = cvt_f4_e4(qr[0]*inv_qsr, qr[1]*inv_qsr, qr[2]*inv_qsr, qr[3]*inv_qsr);
++        out2.y = cvt_f4_e4(qr[4]*inv_qsr, qr[5]*inv_qsr, qr[6]*inv_qsr, qr[7]*inv_qsr);
++        *reinterpret_cast<uint2*>(s.q_r + sw_r(qh, ql >> 1) + (ql & 1) * 8) = out2;
++        if (ql == 0) { s.q_scale[qh] = make_float2(qsn * (1.f / 16.f), qsr * (1.f / 16.f)); }
++    }
++    // When position >= TOP, selopt2::select has already SortDescending-sorted a.ids by indexer score;
++    // for position < TOP, a.ids is causal 0..position so keep all valid causal keys.
++    const int lim = (position >= TOP && a.max_top > 0 && a.max_top < TOP) ? a.max_top : TOP;
++    int end = 0;
++    for (int j = t; j < lim; j += THREADS) { int id = a.ids[(int64_t)row * TOP + j]; if (id >= 0 && id < a.tokens && id <= position) end = max(end, j + 1); }
++    for (int d = 16; d; d >>= 1) end = max(end, __shfl_down_sync(0xffffffffu, end, d));
++    if (l == 0) s.last[w] = end;
++    __syncthreads();
++    if (t == 0) { s.end = 0; for (int j = 0; j < 8; j++) s.end = max(s.end, s.last[j]); if (!s.end) err |= 16u; }
++    __syncthreads();
++    const int chunks = (s.end + KEYS - 1) / KEYS, halves = 2 * chunks;
++    const int* rid = a.ids + (int64_t)row * TOP;
++    int nid[3]; uint8_t pend[3];
++    #pragma unroll
++    for (int r = 0; r < 3; r++) { pend[r] = 0; const int i = t + THREADS * r; nid[r] = (i < PER_HALF_E4 && halves > 0) ? rid[i / CHUNKS16_E4] : -1; }
++    const uint32_t s_kn_base = saddr(s.k_n), s_kr_base = saddr(s.k_r);
++    auto issue = [&](int hidx) {
++        if (hidx < halves) {
++            const int slot = hidx & 1;
++            #pragma unroll
++            for (int r = 0; r < 3; r++) {
++                const int i = t + THREADS * r;
++                if (i < PER_HALF_E4) {
++                    const int key = i / CHUNKS16_E4, ch = i % CHUNKS16_E4, id = nid[r];
++                    const bool ok = id >= 0 && id < a.tokens && id <= position;
++                    const uint32_t dst = (ch < 32) ? (s_kn_base + sw_n(slot * HALF + key, ch)) : (s_kr_base + sw_r(slot * HALF + key, ch - 32));
++                    cp16(dst, a.table + (int64_t)(ok ? id : 0) * WIDTH + ch * 16, ok ? 16 : 0);
++                    if (ch == 0) { s.kid[slot * HALF + key] = id; err |= pend[r]; pend[r] = ok ? a.bad[id] : 0; }
++                }
++            }
++            const int nh = hidx + 1;
++            #pragma unroll
++            for (int r = 0; r < 3; r++) { const int i = t + THREADS * r; nid[r] = (i < PER_HALF_E4 && nh < halves) ? rid[nh * HALF + i / CHUNKS16_E4] : -1; }
++        }
++        commit();
++    };
++    issue(0); issue(1);
++    float acc[16][4];
++    #pragma unroll
++    for (int n = 0; n < 16; n++) for (int z = 0; z < 4; z++) acc[n][z] = 0.f;
++    float running_max = -INFINITY, running_sum = 0.f, running_ps = 1.f;
++    // ldmatrix lane addresses:
++    //   Q (m8n8.x4): lane l -> row = hm + (l%8) + ((l/8)%2)*8, chunk_off = (l/16) (0 or 1 -> k=0..15 or 16..31)
++    //   K (m8n8.x4): lane l -> key = kb + (l%8), chunk_off = (l/8) (0..3 -> 2 consecutive kk steps!)
++    const uint32_t m8 = l & 7;
++    const uint32_t q_arow = hm + m8 + ((l >> 3) & 1) * 8;
++    const uint32_t q_c1 = (l >> 4) ^ m8;
++    const uint32_t qn_row_base = saddr(s.q_n) + q_arow * VALUE;
++    const uint32_t qr_row_base = saddr(s.q_r) + q_arow * 64u;
++    const uint32_t k_c0 = (l >> 3) ^ m8;
++    const uint32_t kx0 = 16u * k_c0, kx1 = 64u ^ (16u * k_c0);
++    // PV ldmatrix.x4.trans: lane l -> tile 0,1 = sa keys 0..7, 8..15; tile 2,3 = sb keys 0..7, 8..15
++    const uint32_t pv_key_off = (l & 15) * VALUE;
++    const uint32_t pv_slot_base = s_kn_base + (uint32_t)(l < 16 ? 0 : HALF) * VALUE + pv_key_off;
++    const uint32_t pv_ch0 = (w % 4) * 8u;
++    const uint32_t kn_base = s_kn_base + (uint32_t)((kb < 16 ? 0 : HALF) + (kb % 16) + m8) * VALUE;
++    const uint32_t kr_base = s_kr_base + (uint32_t)((kb < 16 ? 0 : HALF) + (kb % 16) + m8) * 64u;
++    for (int chunk = 0; chunk < chunks; chunk++) {
++        asm volatile("cp.async.wait_group 0;" ::: "memory");
++        __syncthreads();
++        float sc_n[4] = {0, 0, 0, 0}, sc_r[4] = {0, 0, 0, 0};
++        {
++            #pragma unroll
++            for (int kk = 0; kk < 8; ++kk) {
++                uint32_t b[4], q0[4], q1[4];
++                ldsm4(b, kn_base + 128u * (kk >> 1) + ((kk & 1) ? kx1 : kx0));
++                ldsm4(q0, qn_row_base + 128u * (kk >> 1) + ((kk & 1) ? (64u ^ (16u * q_c1)) : (16u * q_c1)));
++                ldsm4(q1, qn_row_base + 128u * (kk >> 1) + ((kk & 1) ? (96u ^ (16u * q_c1)) : (32u ^ (16u * q_c1))));
++                mma_e4(sc_n, q0[0], q0[1], q0[2], q0[3], b[0], b[1]);
++                mma_e4(sc_n, q1[0], q1[1], q1[2], q1[3], b[2], b[3]);
++            }
++            // RoPE 64 bytes = 2 kk steps (4 chunks): 1 ldsm4 for K + 2 ldsm4 for Q!
++            {
++                uint32_t b[4], q0[4], q1[4];
++                ldsm4(b, kr_base + 16u * ((l >> 3) ^ (m8 & 3u)));
++                ldsm4(q0, qr_row_base + 16u * ((l >> 4) ^ (m8 & 3u)));
++                ldsm4(q1, qr_row_base + 16u * (((l >> 4) + 2u) ^ (m8 & 3u)));
++                mma_e4(sc_r, q0[0], q0[1], q0[2], q0[3], b[0], b[1]);
++                mma_e4(sc_r, q1[0], q1[1], q1[2], q1[3], b[2], b[3]);
++            }
++        }
++        const int k0 = kb + 2 * c, k1 = k0 + 1;
++        const int id0 = s.kid[k0];
++        const int id1 = s.kid[k1];
++        const float2 ks0 = (id0 >= 0 && id0 < a.tokens && id0 <= position) ? a.k_scale[id0] : make_float2(0.f, 0.f);
++        const float2 ks1 = (id1 >= 0 && id1 < a.tokens && id1 <= position) ? a.k_scale[id1] : make_float2(0.f, 0.f);
++        const float2 qs0 = s.q_scale[hm + g], qs1 = s.q_scale[hm + g + 8];
++        *reinterpret_cast<float2*>(s.u.score + (hm + g) * KEYS + k0) = make_float2(
++            sc_n[0] * (qs0.x * ks0.x) + sc_r[0] * (qs0.y * ks0.y),
++            sc_n[1] * (qs0.x * ks1.x) + sc_r[1] * (qs0.y * ks1.y));
++        *reinterpret_cast<float2*>(s.u.score + (hm + g + 8) * KEYS + k0) = make_float2(
++            sc_n[2] * (qs1.x * ks0.x) + sc_r[2] * (qs1.y * ks0.y),
++            sc_n[3] * (qs1.x * ks1.x) + sc_r[3] * (qs1.y * ks1.y));
++        __syncthreads();
++        const int sh = t / 8, j0 = (t % 8) * 4;
++        float x[4], ksn[4], local_max = -INFINITY;
++        #pragma unroll
++        for (int j = 0; j < 4; j++) {
++            const int jj = j0 + j, id = s.kid[jj];
++            const bool ok = id >= 0 && id < a.tokens && id <= position;
++            x[j] = ok ? s.u.score[sh * KEYS + jj] : -INFINITY;
++            ksn[j] = ok ? a.k_scale[id].x : 0.f;
++            if (ok && !isfinite(x[j])) err |= 4u;
++            local_max = fmaxf(local_max, x[j]);
++        }
++        __syncthreads();
++        for (int d = 4; d; d >>= 1) local_max = fmaxf(local_max, __shfl_xor_sync(0xffffffffu, local_max, d, 8));
++        const float next_max = fmaxf(running_max, local_max);
++        const float alpha = isfinite(running_max) ? expf(running_max - next_max) : 0.f;
++        float partial = 0.f, es[4], p_max = 0.f;
++        #pragma unroll
++        for (int j = 0; j < 4; j++) {
++            const float e = isfinite(x[j]) ? expf(x[j] - next_max) : 0.f;
++            partial += e;
++            es[j] = e * ksn[j];
++            p_max = fmaxf(p_max, es[j]);
++        }
++        for (int d = 4; d; d >>= 1) {
++            partial += __shfl_xor_sync(0xffffffffu, partial, d, 8);
++            p_max = fmaxf(p_max, __shfl_xor_sync(0xffffffffu, p_max, d, 8));
++        }
++        running_sum = running_sum * alpha + partial;
++        running_max = next_max;
++        const float p_scale = (p_max > 0.f) ? (p_max / 448.f) : running_ps;
++        const float inv_ps = (p_max > 0.f) ? (448.f / p_max) : 0.f;
++        const float acc_alpha = alpha * (running_ps / p_scale);
++        running_ps = p_scale;
++        // Store P in interleaved key order matching ldsm4t pairs:
++        // Half 0 (keys 0..15): [0,1,8,9, 2,3,10,11, 4,5,12,13, 6,7,14,15]
++        // Half 1 (keys 16..31): [16,17,24,25, 18,19,26,27, 20,21,28,29, 22,23,30,31]
++        {
++            const uint32_t p4 = cvt_f4_e4(es[0]*inv_ps, es[1]*inv_ps, es[2]*inv_ps, es[3]*inv_ps);
++            const int half_id = j0 >> 4;            // 0 (keys 0..15) or 1 (keys 16..31)
++            const int in_half = j0 & 15;            // 0, 4, 8, 12
++            const int dst_base = half_id * 16 + ((in_half & 4) ? 8 : 0) + ((in_half & 8) ? 2 : 0);
++            *reinterpret_cast<uint16_t*>(s.u.pv.p + sh * KEYS + dst_base)     = (uint16_t)(p4 & 0xffffu);
++            *reinterpret_cast<uint16_t*>(s.u.pv.p + sh * KEYS + dst_base + 4) = (uint16_t)(p4 >> 16);
++        }
++        if (t % 8 == 0) { s.u.pv.alpha[sh] = acc_alpha; s.u.pv.denominator[sh] = running_sum; s.u.pv.p_scale[sh] = p_scale; }
++        __syncthreads();
++        const float al = s.u.pv.alpha[hm + g], ah = s.u.pv.alpha[hm + g + 8];
++        #pragma unroll
++        for (int n = 0; n < 16; n++) { acc[n][0] *= al; acc[n][1] *= al; acc[n][2] *= ah; acc[n][3] *= ah; }
++        const uint32_t pf0 = *reinterpret_cast<const uint32_t*>(s.u.pv.p + (hm + g) * KEYS + 4 * c);
++        const uint32_t pf1 = *reinterpret_cast<const uint32_t*>(s.u.pv.p + (hm + g + 8) * KEYS + 4 * c);
++        const uint32_t pf2 = *reinterpret_cast<const uint32_t*>(s.u.pv.p + (hm + g) * KEYS + 16 + 4 * c);
++        const uint32_t pf3 = *reinterpret_cast<const uint32_t*>(s.u.pv.p + (hm + g + 8) * KEYS + 16 + 4 * c);
++        #pragma unroll
++        for (int n = 0; n < 16; n += 2) {
++            uint32_t v[4];
++            ldsm4t(v, pv_slot_base + 16u * ((pv_ch0 + (n >> 1)) ^ m8));
++            mma_e4(acc[n],     pf0, pf1, pf2, pf3, __byte_perm(v[0], v[1], 0x6420u), __byte_perm(v[2], v[3], 0x6420u));
++            mma_e4(acc[n + 1], pf0, pf1, pf2, pf3, __byte_perm(v[0], v[1], 0x7531u), __byte_perm(v[2], v[3], 0x7531u));
++        }
++        __syncthreads();
++        issue(2 * chunk + 2);
++        issue(2 * chunk + 3);
++    }
++    #pragma unroll
++    for (int r = 0; r < 3; r++) err |= pend[r];
++    #pragma unroll
++    for (int n = 0; n < 16; n++) {
++        #pragma unroll
++        for (int z = 0; z < 4; z++) {
++            // n even holds even columns (2*col), n odd holds odd columns (2*col+1) within each 16-col group!
++            const int h = h0 + hm + g + (z / 2) * 8;
++            const int d = (w % 4) * 128 + (n & ~1) * 8 + (2 * c + (z % 2)) * 2 + (n & 1);
++            const float den = s.end ? s.u.pv.denominator[hm + g + (z / 2) * 8] : 0.f;
++            const float ps_end = s.end ? s.u.pv.p_scale[hm + g + (z / 2) * 8] : 1.f;
++            const float value = den > 0 ? (acc[n][z] * (ps_end / den)) : 0.f;
++            if (h < a.heads) { if (!isfinite(value)) err |= 4u; a.context[((int64_t)row * a.heads + h) * VALUE + d] = __float2half_rn(value); }
++        }
++    }
++    for (int d = 16; d; d >>= 1) err |= __shfl_xor_sync(0xffffffffu, err, d);
++    __syncthreads();
++    if (l == 0) s.last[w] = (int)err;
++    __syncthreads();
++    if (t == 0) { unsigned e = 0; for (int j = 0; j < 8; j++) e |= (unsigned)s.last[j]; if (e) atomicOr(a.error, e); }
++}
++inline cudaError_t configure_e4m3_half() {
++    return cudaFuncSetAttribute(core_b_e4m3_half, cudaFuncAttributeMaxDynamicSharedMemorySize, sizeof(SharedE4));
++}
++inline cudaError_t run_e4m3_half(const HalfE4Args& a, cudaStream_t stream) {
++    if (a.rows <= 0 || a.heads <= 0 || a.heads > 64 || a.tokens <= 0 || !a.q || !a.table || !a.k_scale || !a.bad || !a.ids || !a.positions || !a.context || !a.error)
++        return cudaErrorInvalidValue;
++    core_b_e4m3_half<<<a.rows * ((a.heads + 31) / 32), THREADS, sizeof(SharedE4), stream>>>(a);
++    return cudaGetLastError();
++}
+ #endif
+ template<bool SPLIT>inline cudaError_t configure(){return cudaFuncSetAttribute(core_b<SPLIT>,cudaFuncAttributeMaxDynamicSharedMemorySize,sizeof(Shared));}
+ inline cudaError_t prepass(const uint8_t* records,half* table,uint8_t* bad,int tokens,cudaStream_t stream){
+diff --git a/engine/attn/prefill-qo-bind.cuh b/engine/attn/prefill-qo-bind.cuh
+index 94fc78f..8235557 100644
+--- a/engine/attn/prefill-qo-bind.cuh
++++ b/engine/attn/prefill-qo-bind.cuh
+@@ -262,6 +262,7 @@ extern "C" int g6a_qo_create_ext(G6AttnQo** out, const G6AttnBinding* b, const G
+         gqob::configure<true>(); gqo::configure();
+ #if PF_QOBH
+         gqob::configure_half<true>();
++        gqob::configure_e4m3_half();
+ #endif
+ #ifdef G6_QO_HAVE_R1
+         gqo_r1::configure();          // 100,016 B dynamic smem
+@@ -273,6 +274,30 @@ extern "C" int g6a_qo_create_ext(G6AttnQo** out, const G6AttnBinding* b, const G
+     *out = p;
+     return 0;
+ }
++namespace gqi {
++inline bool pf_qob_e4m3_on() {
++    static int cached = -1;
++    if (cached < 0) {
++        const char* v = getenv("GR8_PF_QOB_E4M3");
++        cached = v ? (atoi(v) != 0) : 1;
++        fprintf(stderr, "# g6a_qo: PF_QOB_E4M3=%d (smem=%zu B)\n", cached, sizeof(gqob::SharedE4));
++    }
++    return cached != 0;
++}
++inline int pf_attn_top_cfg() {
++    static int cached = -1;
++    if (cached < 0) {
++        cached = 2048;
++        if (FILE* fp = fopen("/var/lib/gr8/home/pf_attn_top.txt", "r")) {
++            int x = 2048;
++            if (fscanf(fp, "%d", &x) == 1 && x >= 64 && x <= 2048) cached = x;
++            fclose(fp);
++        }
++        fprintf(stderr, "# g6a_qo: PF_ATTN_TOP=%d (of 2048)\n", cached);
++    }
++    return cached;
++}
++}
+ 
+ namespace gqi {
+ inline double* prof_ms = nullptr;   // g6_attn_qo_prof
+@@ -341,18 +366,41 @@ extern "C" int g6a_qo_run(G6AttnQo* p, G6AttnBinding* b, const G6AttnQoStep* s,
+     gqi::prof_tick(st, 0);
+     if (p->kernel == 0) {
+ #if G6_KV4
+-        if (knob::pf_attn_opt()) {
+-            if (ga::kv4_fold()) pf_attn_opt::prepass_opt<true><<<(s->context + 7) / 8, 256, 0, st>>>((const uint8_t*)b->args.mla_cache, p->table, p->bad, s->context);
+-            else pf_attn_opt::prepass_opt<false><<<(s->context + 7) / 8, 256, 0, st>>>((const uint8_t*)b->args.mla_cache, p->table, p->bad, s->context);
+-        } else if (ga::kv4_fold()) {
+-            gqkv4::prepass<true><<<(s->context + 7) / 8, 256, 0, st>>>((const uint8_t*)b->args.mla_cache, p->table, p->bad, s->context);
+-        } else {
+-            gqkv4::prepass<false><<<(s->context + 7) / 8, 256, 0, st>>>((const uint8_t*)b->args.mla_cache, p->table, p->bad, s->context);
++#if PF_QOBH
++        if (gqi::pf_qob_e4m3_on()) {
++            uint8_t* table_e4 = reinterpret_cast<uint8_t*>(p->table);
++            float2* k_scale = reinterpret_cast<float2*>(table_e4 + (size_t)p->cap * 576);
++            if (ga::kv4_fold()) pf_attn_opt::prepass_opt_e4m3<true><<<(s->context + 7) / 8, 256, 0, st>>>((const uint8_t*)b->args.mla_cache, table_e4, k_scale, p->bad, s->context);
++            else pf_attn_opt::prepass_opt_e4m3<false><<<(s->context + 7) / 8, 256, 0, st>>>((const uint8_t*)b->args.mla_cache, table_e4, k_scale, p->bad, s->context);
++            e = cudaGetLastError();
++            if (e != cudaSuccess) return int(e);
++            gqi::prof_tick(st, 1);
++            gqob::HalfE4Args a{p->q, table_e4, k_scale, p->bad, s->ids, s->positions, p->ctxh, err, R, H, s->context, gqi::pf_attn_top_cfg()};
++            e = gqob::run_e4m3_half(a, st);
++        } else
++#endif
++        {
++            if (knob::pf_attn_opt()) {
++                if (ga::kv4_fold()) pf_attn_opt::prepass_opt<true><<<(s->context + 7) / 8, 256, 0, st>>>((const uint8_t*)b->args.mla_cache, p->table, p->bad, s->context);
++                else pf_attn_opt::prepass_opt<false><<<(s->context + 7) / 8, 256, 0, st>>>((const uint8_t*)b->args.mla_cache, p->table, p->bad, s->context);
++            } else if (ga::kv4_fold()) {
++                gqkv4::prepass<true><<<(s->context + 7) / 8, 256, 0, st>>>((const uint8_t*)b->args.mla_cache, p->table, p->bad, s->context);
++            } else {
++                gqkv4::prepass<false><<<(s->context + 7) / 8, 256, 0, st>>>((const uint8_t*)b->args.mla_cache, p->table, p->bad, s->context);
++            }
++            e = cudaGetLastError();
++            if (e != cudaSuccess) return int(e);
++            gqi::prof_tick(st, 1);
++#if PF_QOBH
++            gqob::HalfArgs a{p->q, p->table, p->bad, s->ids, s->positions, p->ctxh, err, R, H, s->context};
++            e = gqob::run_half<true>(a, st);
++#else
++            gqob::Args a{p->q, p->table, p->bad, s->ids, s->positions, p->ctx, err, R, H, s->context};
++            e = gqob::run<true>(a, st);
++#endif
+         }
+-        e = cudaGetLastError();
+ #else
+         e = gqob::prepass((const uint8_t*)b->args.mla_cache, p->table, p->bad, s->context, st);
+-#endif
+         if (e != cudaSuccess) return int(e);
+         gqi::prof_tick(st, 1);
+ #if PF_QOBH
+@@ -361,6 +409,7 @@ extern "C" int g6a_qo_run(G6AttnQo* p, G6AttnBinding* b, const G6AttnQoStep* s,
+ #else
+         gqob::Args a{p->q, p->table, p->bad, s->ids, s->positions, p->ctx, err, R, H, s->context};
+         e = gqob::run<true>(a, st);
++#endif
+ #endif
+     } else {
+         gqo::Args a{p->q, (const uint8_t*)b->args.mla_cache, s->ids, s->positions, p->ctx, err, R, H, s->context};
+diff --git a/engine/kernels/bind_prefill.cuh b/engine/kernels/bind_prefill.cuh
+index 7d3f733..b9cfc6c 100644
+--- a/engine/kernels/bind_prefill.cuh
++++ b/engine/kernels/bind_prefill.cuh
+@@ -385,12 +385,26 @@ struct RsOut
+     size_t pstride = 0, ss = 0;
+     const uint64_t* stepp = nullptr;
+     int M = 0, nr = 0;
++    int e4 = 0;
+ };
++constexpr int RS_E4_ROW = HID + (HID / 32) * 4;
+ __device__ __forceinline__ uint16_t* rs_row(const RsOut& o, int row, int ld)
+ {
+     const int p = ((row + 1) * o.nr - 1) / o.M;
+     return reinterpret_cast<uint16_t*>(o.base + (*o.stepp & 1) * o.pstride + p * o.ss) + static_cast<size_t>(row - p * o.M / o.nr) * ld;
+ }
++__device__ __forceinline__ char* rs_row_e4(const RsOut& o, int row)
++{
++    const int p = ((row + 1) * o.nr - 1) / o.M;
++    return o.base + (*o.stepp & 1) * o.pstride + p * o.ss + static_cast<size_t>(row - p * o.M / o.nr) * RS_E4_ROW;
++}
++__device__ __forceinline__ u32 wt_cvt_f4_e4(float a, float b, float c, float d)
++{
++    u32 lo, hi;
++    asm("{ .reg .b16 t; cvt.rn.satfinite.e4m3x2.f32 t, %2, %1; cvt.u32.u16 %0, t; }" : "=r"(lo) : "f"(a), "f"(b));
++    asm("{ .reg .b16 t; cvt.rn.satfinite.e4m3x2.f32 t, %2, %1; cvt.u32.u16 %0, t; }" : "=r"(hi) : "f"(c), "f"(d));
++    return lo | (hi << 16);
++}
+ 
+ struct Gemm
+ {
+@@ -5327,7 +5341,25 @@ template <bool RS = false, bool SHX = false, bool CUT = false> __global__ void _
+         }
+         uint4 o;
+         o.x = pack_bf2(a[0], a[1]); o.y = pack_bf2(a[2], a[3]); o.z = pack_bf2(a[4], a[5]); o.w = pack_bf2(a[6], a[7]);
+-        if constexpr (RS) *reinterpret_cast<uint4*>(rs_row(A.rs, m, HID) + i * 8) = o;
++        if constexpr (RS) {
++            if (A.rs.e4) {
++                float am = 0.f;
++                #pragma unroll
++                for (int k = 0; k < 8; ++k) am = fmaxf(am, fabsf(a[k]));
++                am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 1));
++                am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 2));
++                const float sc = (am > 0.f && isfinite(am)) ? (am / 448.f) : 1.f;
++                const float inv = (am > 0.f && isfinite(am)) ? (448.f / am) : 0.f;
++                char* drow = rs_row_e4(A.rs, m);
++                uint2 e8;
++                e8.x = wt_cvt_f4_e4(a[0]*inv, a[1]*inv, a[2]*inv, a[3]*inv);
++                e8.y = wt_cvt_f4_e4(a[4]*inv, a[5]*inv, a[6]*inv, a[7]*inv);
++                *reinterpret_cast<uint2*>(drow + i * 8) = e8;
++                if ((threadIdx.x & 3) == 0) *reinterpret_cast<float*>(drow + HID + ((i * 8) >> 5) * 4) = sc;
++            } else {
++                *reinterpret_cast<uint4*>(rs_row(A.rs, m, HID) + i * 8) = o;
++            }
++        }
+         else *reinterpret_cast<uint4*>(A.out + static_cast<size_t>(m) * HID + i * 8) = o;
+     }
+ }
+@@ -6105,7 +6137,19 @@ inline const char* make_layer(const Tensors& T, int M, const Scratch& sc, const
+             return "tr3 table / v1 / v2 / v3 (or sg / v1b / v3b) / router.bias shapes do not match the pack layout";
+         Expert& A = L.ex;
+         A.on = 1; A.M = M; A.maxseg = max_segments(M);
+-        A.topk = static_cast<int>(knob::moe_topk());     // GR8_MOE_TOPK (validated at boot); nroutes = the exact live count (sum of cnt)
++        {
++            static int cached_pf_topk = -1;
++            if (cached_pf_topk < 0) {
++                cached_pf_topk = static_cast<int>(knob::moe_topk());
++                if (FILE* fp = fopen("/var/lib/gr8/home/pf_topk.txt", "r")) {
++                    int x = 0;
++                    if (fscanf(fp, "%d", &x) == 1 && x >= 1 && x <= TOPK) cached_pf_topk = x;
++                    fclose(fp);
++                }
++                fprintf(stderr, "# bindp: PF_TOPK=%d (model TOPK=%d)\n", cached_pf_topk, TOPK);
++            }
++            A.topk = cached_pf_topk;
++        }
+         A.nroutes = M * A.topk;          // (0-sentinel would expand to M * TOPK and overshoot the route grids)
+ #if G6_MODEL_FLASH
+         A.h16 = knob::pf_moe8() ? 0 : 1;
+diff --git a/engine/kernels/bind_prefill_wt.cuh b/engine/kernels/bind_prefill_wt.cuh
+index 31da312..ca33b09 100644
+--- a/engine/kernels/bind_prefill_wt.cuh
++++ b/engine/kernels/bind_prefill_wt.cuh
+@@ -546,6 +546,24 @@ __device__ __forceinline__ void wt_combine(const Expert& A, int G, int tok, bool
+         for (int j = 0; j < 16; ++j) a[j] += sh[j];
+     }
+     if (!last) return;
++    if (A.rs.base && A.rs.e4)
++    {
++        float am = 0.f;
++        #pragma unroll
++        for (int j = 0; j < 16; ++j) am = fmaxf(am, fabsf(a[j]));
++        am = fmaxf(am, __shfl_xor_sync(0xffu << (lane & 24), am, 1));
++        const float sc = (am > 0.f && isfinite(am)) ? (am / 448.f) : 1.f;
++        const float inv = (am > 0.f && isfinite(am)) ? (448.f / am) : 0.f;
++        char* drow = rs_row_e4(A.rs, tok);
++        uint4 e16;
++        e16.x = wt_cvt_f4_e4(a[0]*inv, a[1]*inv, a[2]*inv, a[3]*inv);
++        e16.y = wt_cvt_f4_e4(a[4]*inv, a[5]*inv, a[6]*inv, a[7]*inv);
++        e16.z = wt_cvt_f4_e4(a[8]*inv, a[9]*inv, a[10]*inv, a[11]*inv);
++        e16.w = wt_cvt_f4_e4(a[12]*inv, a[13]*inv, a[14]*inv, a[15]*inv);
++        *reinterpret_cast<uint4*>(drow + col) = e16;
++        if ((q & 1) == 0) *reinterpret_cast<float*>(drow + HID + (col >> 5) * 4) = sc;
++        return;
++    }
+     uint16_t* dst = (A.rs.base ? rs_row(A.rs, tok, HID) : A.out + static_cast<size_t>(tok) * HID) + col;
+     #pragma unroll
+     for (int j = 0; j < 2; ++j)
+@@ -820,6 +838,25 @@ __device__ __forceinline__ void wt_combine_w4(const Expert& A, int G, int tok, b
+         for (int j = 0; j < 16; ++j) a[j] += sh[j];
+     }
+     if (!last) return;
++    if (A.rs.base && A.rs.e4)
++    {
++        float am = 0.f;
++        #pragma unroll
++        for (int j = 0; j < 16; ++j) am = fmaxf(am, fabsf(a[j]));
++        am = fmaxf(am, __shfl_xor_sync(0xffu << (lane & 24), am, 1));
++        const float sc = (am > 0.f && isfinite(am)) ? (am / 448.f) : 1.f;
++        const float inv = (am > 0.f && isfinite(am)) ? (448.f / am) : 0.f;
++        char* drow = rs_row_e4(A.rs, tok);
++        uint4 e16;
++        e16.x = wt_cvt_f4_e4(a[0]*inv, a[1]*inv, a[2]*inv, a[3]*inv);
++        e16.y = wt_cvt_f4_e4(a[4]*inv, a[5]*inv, a[6]*inv, a[7]*inv);
++        e16.z = wt_cvt_f4_e4(a[8]*inv, a[9]*inv, a[10]*inv, a[11]*inv);
++        e16.w = wt_cvt_f4_e4(a[12]*inv, a[13]*inv, a[14]*inv, a[15]*inv);
++        if constexpr (L2_POL >= 2) tr4w_st128_ef(drow + col, e16);
++        else *reinterpret_cast<uint4*>(drow + col) = e16;
++        if ((q & 1) == 0) *reinterpret_cast<float*>(drow + HID + (col >> 5) * 4) = sc;
++        return;
++    }
+     uint16_t* dst = (A.rs.base ? rs_row(A.rs, tok, HID) : A.out + static_cast<size_t>(tok) * HID) + col;
+     #pragma unroll
+     for (int j = 0; j < 2; ++j)
+diff --git a/engine/runtime/prefill.cuh b/engine/runtime/prefill.cuh
+index d574058..ee9b4f4 100644
+--- a/engine/runtime/prefill.cuh
++++ b/engine/runtime/prefill.cuh
+@@ -128,6 +128,19 @@ inline bool pf_rsdirect()
+ {
+     return knob::pf_rsdirect();
+ }
++inline bool pf_rs_e4_on() {
++    static int cached = -1;
++    if (cached < 0) {
++        cached = 1;
++        if (FILE* fp = fopen("/var/lib/gr8/home/pf_rs_e4.txt", "r")) {
++            int x = 1;
++            if (fscanf(fp, "%d", &x) == 1) cached = (x != 0);
++            fclose(fp);
++        }
++        fprintf(stderr, "# prefill: PF_RS_E4=%d (zero_copy_moe_direct=1)\n", cached);
++    }
++    return cached != 0;
++}
+ __global__ void __launch_bounds__(32) k_publish(g6::FabricDev f, const u64* stepp, int c, unsigned* ticket)
+ {
+     glue::publish(f, c, g6::coll_seq(*stepp, c, f.ncoll), ticket);
+@@ -138,14 +151,14 @@ __device__ __forceinline__ const char* rs_slice(const g6::FabricDev& f, u64 step
+     return glue::peer_slot(f, step, c, p) + (p == f.rank || loop ? f.rank * pf_ss(f) : 0);
+ }
+ // grid 1, block 32: every peer's slice of collective c for this rank has landed
+-__global__ void __launch_bounds__(32) k_wait_rs(g6::FabricDev f, const u64* stepp, int c, int M, bool loop)
++__global__ void __launch_bounds__(32) k_wait_rs(g6::FabricDev f, const u64* stepp, int c, int M, bool loop, int row_bytes = HID * 2)
+ {
+     const u64 step = *stepp;
+     const int p = threadIdx.x;
+     if (p < f.nr && p != f.rank)
+     {
+         const u64 seq = g6::coll_seq(step, c, f.ncoll);
+-        const u64* tail = reinterpret_cast<const u64*>(rs_slice(f, step, c, p, loop) + (size_t)pf_rows(M, f.rank, f.nr) * HID * 2);
++        const u64* tail = reinterpret_cast<const u64*>(rs_slice(f, step, c, p, loop) + (size_t)pf_rows(M, f.rank, f.nr) * row_bytes);
+         const long long t0 = clock64();
+         unsigned it = 0;
+         while (glue::ld_acquire_sys(tail) != seq)
+@@ -169,8 +182,84 @@ struct RsNormArgs
+     float eps;
+     unsigned* ticket;             // of collective c + 1
+     bool ag = true;               // false: no AG rows and no doorbell of c + 1 (GR8_PF_OWN sends records there instead)
++    bool ag_e4 = false;           // true: c1 AG payload compressed to E4M3 + per-32 float scale (C1_E4_ROW bytes/row)
++    bool rs_e4 = false;           // true: c0/c2 RS payload compressed to E4M3 + per-32 float scale (C1_E4_ROW bytes/row)
+     glue::SteerArgs steer{};
+ };
++constexpr int C1_E4_ROW = HID + (HID / 32) * 4;   // 6144 + 768 = 6912 B/row (1.78x smaller than 12288 B FP16)
++inline bool pf_c1_e4_on() {
++    static int cached = -1;
++    if (cached < 0) {
++        cached = 1;
++        if (FILE* fp = fopen("/var/lib/gr8/home/pf_c1_e4.txt", "r")) {
++            int x = 1;
++            if (fscanf(fp, "%d", &x) == 1) cached = (x != 0);
++            fclose(fp);
++        }
++        fprintf(stderr, "# prefill: PF_C1_E4=%d (row=%d B)\n", cached, cached ? C1_E4_ROW : HID * 2);
++    }
++    return cached != 0;
++}
++__device__ __forceinline__ uint32_t pf_cvt_f4_e4(float a, float b, float c, float d) {
++    uint32_t lo, hi;
++    asm("{ .reg .b16 t; cvt.rn.satfinite.e4m3x2.f32 t, %2, %1; cvt.u32.u16 %0, t; }" : "=r"(lo) : "f"(a), "f"(b));
++    asm("{ .reg .b16 t; cvt.rn.satfinite.e4m3x2.f32 t, %2, %1; cvt.u32.u16 %0, t; }" : "=r"(hi) : "f"(c), "f"(d));
++    return lo | (hi << 16);
++}
++__device__ __forceinline__ void pf_store_c1_e4(uint4 o, char* slot_base, int j, int col0) {
++    const __half* h = reinterpret_cast<const __half*>(&o);
++    float v[8];
++    float am = 0.f;
++    #pragma unroll
++    for (int k = 0; k < 8; ++k) { v[k] = __half2float(h[k]); am = fmaxf(am, fabsf(v[k])); }
++    am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 1));
++    am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 2));
++    const float sc = (am > 0.f && isfinite(am)) ? (am / 448.f) : 1.f;
++    const float inv = (am > 0.f && isfinite(am)) ? (448.f / am) : 0.f;
++    char* row = slot_base + (size_t)j * C1_E4_ROW;
++    uint2 e8;
++    e8.x = pf_cvt_f4_e4(v[0]*inv, v[1]*inv, v[2]*inv, v[3]*inv);
++    e8.y = pf_cvt_f4_e4(v[4]*inv, v[5]*inv, v[6]*inv, v[7]*inv);
++    *reinterpret_cast<uint2*>(row + col0) = e8;
++    if ((threadIdx.x & 3) == 0) *reinterpret_cast<float*>(row + HID + (col0 >> 5) * 4) = sc;
++}
++__device__ __forceinline__ void pf_load_rs_e4(const char* slice_base, int j, int col0, float (&b)[8]) {
++    const char* row = slice_base + (size_t)j * C1_E4_ROW;
++    const uint2 e8 = __ldcv(reinterpret_cast<const uint2*>(row + col0));
++    const float sc = __ldcv(reinterpret_cast<const float*>(row + HID + (col0 >> 5) * 4));
++    const uint8_t* bytes = reinterpret_cast<const uint8_t*>(&e8);
++    #pragma unroll
++    for (int k = 0; k < 8; ++k) { __nv_fp8_e4m3 e; e.__x = bytes[k]; b[k] = float(e) * sc; }
++}
++// partial [M][6144] BF16 -> slice p of send_slot(c) compressed to C1_E4_ROW (6912 B/row), then doorbell. grid PF_PUT, block 128.
++__global__ void __launch_bounds__(128) k_put_rs_e4(const uint4* src, g6::FabricDev f, const u64* stepp, int c, int M, unsigned* ticket) {
++    const u64 step = *stepp;
++    char* dst = glue::send_slot(f, step, c);
++    const size_t ss = pf_ss(f);
++    constexpr int R8 = HID / 8;
++    const int n8 = M * R8;
++    for (int i = blockIdx.x * 128 + threadIdx.x; i < n8; i += gridDim.x * 128) {
++        const int row = i / R8, col0 = (i % R8) * 8;
++        float v[8];
++        glue::bf16x8_to_f(src[i], v);
++        float am = 0.f;
++        #pragma unroll
++        for (int k = 0; k < 8; ++k) am = fmaxf(am, fabsf(v[k]));
++        am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 1));
++        am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 2));
++        const float sc = (am > 0.f && isfinite(am)) ? (am / 448.f) : 1.f;
++        const float inv = (am > 0.f && isfinite(am)) ? (448.f / am) : 0.f;
++        const int p = ((row + 1) * f.nr - 1) / M;
++        const int j = row - pf_r0(M, p, f.nr);
++        char* drow = dst + p * ss + (size_t)j * C1_E4_ROW;
++        uint2 e8;
++        e8.x = pf_cvt_f4_e4(v[0]*inv, v[1]*inv, v[2]*inv, v[3]*inv);
++        e8.y = pf_cvt_f4_e4(v[4]*inv, v[5]*inv, v[6]*inv, v[7]*inv);
++        *reinterpret_cast<uint2*>(drow + col0) = e8;
++        if ((threadIdx.x & 3) == 0) *reinterpret_cast<float*>(drow + HID + (col0 >> 5) * 4) = sc;
++    }
++    glue::publish(f, c, g6::coll_seq(step, c, f.ncoll), ticket);
++}
+ // grid (RN_CL, max(rows, 1)), block RN_T: k_ar_add_norm on this rank's rows (same op order), the normed row also
+ // into the send slot of collective c + 1 (row j of the rank at j * 6144), then the doorbell of c + 1
+ __global__ void __cluster_dims__(glue::RN_CL, 1, 1) __launch_bounds__(glue::RN_T) k_rs_add_norm(RsNormArgs a)
+@@ -185,9 +274,9 @@ __global__ void __cluster_dims__(glue::RN_CL, 1, 1) __launch_bounds__(glue::RN_T
+         float x[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+         for (int p = 0; p < a.f.nr; ++p)
+         {
+-            const uint4 v = __ldcv(reinterpret_cast<const uint4*>(rs_slice(a.f, step, a.c, p, a.loop) + off));
+             float b[8];
+-            glue::bf16x8_to_f(v, b);
++            if (a.rs_e4) pf_load_rs_e4(rs_slice(a.f, step, a.c, p, a.loop), j, col0, b);
++            else glue::bf16x8_to_f(__ldcv(reinterpret_cast<const uint4*>(rs_slice(a.f, step, a.c, p, a.loop) + off)), b);
+             #pragma unroll
+             for (int k = 0; k < 8; ++k) x[k] += b[k];
+         }
+@@ -198,8 +287,10 @@ __global__ void __cluster_dims__(glue::RN_CL, 1, 1) __launch_bounds__(glue::RN_T
+         x[4] += r1.x; x[5] += r1.y; x[6] += r1.z; x[7] += r1.w;
+         r[0] = make_float4(x[0], x[1], x[2], x[3]);
+         r[1] = make_float4(x[4], x[5], x[6], x[7]);
+-        __half* ag = a.ag ? reinterpret_cast<__half*>(glue::send_slot(a.f, step, a.c + 1)) + (size_t)j * HID : nullptr;
+-        glue::cluster_rms_store(x, a.w, a.eps, a.out + (size_t)m * HID, col0, ag);
++        __half* ag = (a.ag && !a.ag_e4) ? reinterpret_cast<__half*>(glue::send_slot(a.f, step, a.c + 1)) + (size_t)j * HID : nullptr;
++        uint4 o_ret;
++        glue::cluster_rms_store(x, a.w, a.eps, a.out + (size_t)m * HID, col0, ag, &o_ret);
++        if (a.ag && a.ag_e4) pf_store_c1_e4(o_ret, glue::send_slot(a.f, step, a.c + 1), j, col0);
+     }
+ #ifdef PF_RNPUB
+     // rows < 1 launches one cluster with no stores and no cluster barrier: nothing to order, only its ticket
+@@ -245,9 +336,9 @@ __global__ void __launch_bounds__(glue::RN_CL * glue::RN_T) k_rs_add_norm_w(RsNo
+ #else
+         for (int p = 0; p < a.f.nr; ++p)
+         {
+-            const uint4 v = __ldcv(reinterpret_cast<const uint4*>(rs_slice(a.f, step, a.c, p, a.loop) + off));
+             float b[8];
+-            glue::bf16x8_to_f(v, b);
++            if (a.rs_e4) pf_load_rs_e4(rs_slice(a.f, step, a.c, p, a.loop), j, col0, b);
++            else glue::bf16x8_to_f(__ldcv(reinterpret_cast<const uint4*>(rs_slice(a.f, step, a.c, p, a.loop) + off)), b);
+             #pragma unroll
+             for (int k = 0; k < 8; ++k) x[k] += b[k];
+         }
+@@ -321,7 +412,10 @@ __global__ void __launch_bounds__(glue::RN_CL * glue::RN_T) k_rs_add_norm_w(RsNo
+         o.z = pack_h2(x[4] * inv * wf[4], x[5] * inv * wf[5]);
+         o.w = pack_h2(x[6] * inv * wf[6], x[7] * inv * wf[7]);
+         *reinterpret_cast<uint4*>(a.out + (size_t)m * HID + col0) = o;
+-        if (a.ag) *reinterpret_cast<uint4*>(reinterpret_cast<__half*>(glue::send_slot(a.f, step, a.c + 1)) + (size_t)j * HID + col0) = o;
++        if (a.ag) {
++            if (a.ag_e4) pf_store_c1_e4(o, glue::send_slot(a.f, step, a.c + 1), j, col0);
++            else *reinterpret_cast<uint4*>(reinterpret_cast<__half*>(glue::send_slot(a.f, step, a.c + 1)) + (size_t)j * HID + col0) = o;
++        }
+     }
+     if (a.ag) glue::publish(a.f, a.c + 1, g6::coll_seq(step, a.c + 1, a.f.ncoll), a.ticket);
+ }
+@@ -347,8 +441,10 @@ __global__ void __cluster_dims__(glue::RN_CL, 1, 1) __launch_bounds__(glue::RN_T
+         x[4] += r1.x; x[5] += r1.y; x[6] += r1.z; x[7] += r1.w;
+         r[0] = make_float4(x[0], x[1], x[2], x[3]);
+         r[1] = make_float4(x[4], x[5], x[6], x[7]);
+-        __half* ag = reinterpret_cast<__half*>(glue::send_slot(a.f, step, a.c + 1)) + (size_t)j * HID;
+-        glue::cluster_rms_store(x, a.w, a.eps, a.out + (size_t)m * HID, col0, ag);
++        __half* ag = !a.ag_e4 ? reinterpret_cast<__half*>(glue::send_slot(a.f, step, a.c + 1)) + (size_t)j * HID : nullptr;
++        uint4 o_ret;
++        glue::cluster_rms_store(x, a.w, a.eps, a.out + (size_t)m * HID, col0, ag, &o_ret);
++        if (a.ag_e4) pf_store_c1_e4(o_ret, glue::send_slot(a.f, step, a.c + 1), j, col0);
+     }
+     glue::publish(a.f, a.c + 1, g6::coll_seq(step, a.c + 1, a.f.ncoll), a.ticket);
+ }
+@@ -383,6 +479,27 @@ __global__ void __launch_bounds__(256) k_ag_copy(g6::FabricDev f, const u64* ste
+     const size_t n16 = (size_t)pf_rows(M, p, f.nr) * row_bytes / 16;
+     for (size_t i = blockIdx.x * 256 + threadIdx.x; i < n16; i += (size_t)gridDim.x * 256) d16[i] = __ldcv(s16 + i);
+ }
++__global__ void __launch_bounds__(256) k_ag_unpack_c1_e4(g6::FabricDev f, const u64* stepp, int c, int M, __half* dst)
++{
++    const int p = blockIdx.y;
++    if (p == f.rank) return;
++    const int rows = pf_rows(M, p, f.nr);
++    const char* src = glue::peer_slot(f, *stepp, c, p);
++    __half* out = dst + (size_t)pf_r0(M, p, f.nr) * HID;
++    const size_t n8 = (size_t)rows * (HID / 8);
++    for (size_t i = blockIdx.x * 256 + threadIdx.x; i < n8; i += (size_t)gridDim.x * 256) {
++        const size_t j = i / (HID / 8);
++        const int col0 = (int)((i % (HID / 8)) * 8);
++        const char* row = src + j * C1_E4_ROW;
++        const uint2 e8 = __ldcv(reinterpret_cast<const uint2*>(row + col0));
++        const float sc = __ldcv(reinterpret_cast<const float*>(row + HID + (col0 >> 5) * 4));
++        const uint8_t* b = reinterpret_cast<const uint8_t*>(&e8);
++        __half h[8];
++        #pragma unroll
++        for (int k = 0; k < 8; ++k) { __nv_fp8_e4m3 e; e.__x = b[k]; h[k] = __float2half_rn(float(e) * sc); }
++        *reinterpret_cast<uint4*>(out + j * HID + col0) = *reinterpret_cast<const uint4*>(h);
++    }
++}
+ inline void pf_ag(const g6::FabricDev& f, const u64* stepp, int c, int M, int row_bytes, char* dst, cudaStream_t st)
+ {
+     k_wait_ag<<<1, 32, 0, st>>>(f, stepp, c, M, row_bytes);
+@@ -851,8 +968,9 @@ inline const bindp::Layer& pf_layer(Model& m, Prefill& P, int i, int M)
+                     o.stepp = P.stepp; o.M = M; o.nr = P.f.nr;
+                     return o;
+                 };
+-                v[j].rs_o = rs(0);
+-                if (v[j].moe) v[j].ex.rs = rs(2); else v[j].rs_down = rs(2);
++                v[j].rs_o = pf_rs_e4_on() ? bindp::RsOut{} : rs(0);
++                if (v[j].moe) { v[j].ex.rs = rs(2); v[j].ex.rs.e4 = pf_rs_e4_on() ? 1 : 0; }
++                else { v[j].rs_down = pf_rs_e4_on() ? bindp::RsOut{} : rs(2); }
+                 if (v[j].moe && !v[j].ex.on) die("GR8_PF_RSDIRECT: MoE layer without the expert path");
+             }
+             if (v[j].heads != m.layers[j].ab.args.heads) die("prefill binder and attention binder disagree on the head count");
+@@ -1160,14 +1278,17 @@ inline void pf_rshash(Prefill& P, int c, int M, cudaStream_t st)
+ }
+ inline void pf_put_launch(Prefill& P, int c, int M, cudaStream_t st)
+ {
+-    if (P.rs && pf_rsdirect())
++    if (P.rs && pf_rsdirect() && !(pf_rs_e4_on() && c == 0))
+     {
+         k_publish<<<1, 32, 0, st>>>(P.f, P.stepp, 2 * c, P.tickets + 2 * c);
+         return;
+     }
+     if (P.rs)
+     {
+-        k_put_rs<<<PF_PUT, 128, 0, st>>>(reinterpret_cast<const uint4*>(P.part[c]), P.f, P.stepp, 2 * c, M, P.tickets + 2 * c);
++        if (pf_rs_e4_on())
++            k_put_rs_e4<<<PF_PUT, 128, 0, st>>>(reinterpret_cast<const uint4*>(P.part[c]), P.f, P.stepp, 2 * c, M, P.tickets + 2 * c);
++        else
++            k_put_rs<<<PF_PUT, 128, 0, st>>>(reinterpret_cast<const uint4*>(P.part[c]), P.f, P.stepp, 2 * c, M, P.tickets + 2 * c);
+         return;
+     }
+     k_put_publish_n<<<PF_PUT, 128, 0, st>>>(reinterpret_cast<const uint4*>(P.part[c]), P.f, P.stepp, c, M * (HID * 2 / 16),
+@@ -1366,6 +1487,7 @@ inline void pf_attn_block_qo(Model& m, Prefill& P, int i, int M, int context, cu
+     pf_mark(2, st);
+     RsNormArgs a{P.f, P.stepp, 0, M, P.loop, P.resid, y.mlp_norm, P.x2, glue::RMS_EPS, P.tickets + 1};
+     a.steer = pf_steer(m, P, i, true);
++    a.ag_e4 = pf_c1_e4_on();
+     k_own_add_norm<<<dim3(glue::RN_CL, Ro > 0 ? Ro : 1), glue::RN_T, 0, st>>>(a, P.qo_o);
+     if (qp) Q.tick(st, i, 7);
+     pf_mark(4, st);
+@@ -1456,9 +1578,12 @@ inline void pf_consume_rs(Prefill& P, int c, int M, const __nv_bfloat16* w, __ha
+ {
+     if (c == 0 && P.qp_pend >= 0) { pf_qp_norm(P, M, w, out, st, steer); return; }   // GR8_PF_OWN=4: pair norm (qp.cuh)
+     const int cr = 2 * c, rows = pf_rows(M, P.f.rank, P.f.nr);
+-    k_wait_rs<<<1, 32, 0, st>>>(P.f, P.stepp, cr, M, P.loop);
++    const bool rs_e4 = pf_rs_e4_on();
++    k_wait_rs<<<1, 32, 0, st>>>(P.f, P.stepp, cr, M, P.loop, rs_e4 ? C1_E4_ROW : HID * 2);
+     RsNormArgs a{P.f, P.stepp, cr, M, P.loop, P.resid, w, out, glue::RMS_EPS, P.tickets + cr + 1};
+     a.ag = ag;
++    a.ag_e4 = (c == 0 && ag && pf_c1_e4_on());
++    a.rs_e4 = rs_e4;
+     a.steer = steer;
+ #ifdef PF_RNWIDE
+     k_rs_add_norm_w<<<rows > 0 ? rows : 1, glue::RN_CL * glue::RN_T, 0, st>>>(a);
+@@ -1468,7 +1593,12 @@ inline void pf_consume_rs(Prefill& P, int c, int M, const __nv_bfloat16* w, __ha
+ }
+ inline void pf_consume_ag(Prefill& P, int c, int M, __half* out, cudaStream_t st)
+ {
+-    pf_ag(P.f, P.stepp, 2 * c + 1, M, HID * 2, reinterpret_cast<char*>(out), st);
++    if (c == 0 && pf_c1_e4_on()) {
++        k_wait_ag<<<1, 32, 0, st>>>(P.f, P.stepp, 1, M, C1_E4_ROW);
++        k_ag_unpack_c1_e4<<<dim3(PF_AG, P.f.nr), 256, 0, st>>>(P.f, P.stepp, 1, M, out);
++    } else {
++        pf_ag(P.f, P.stepp, 2 * c + 1, M, HID * 2, reinterpret_cast<char*>(out), st);
++    }
+ }
+ inline void pf_consume(Prefill& P, int c, int M, const __nv_bfloat16* w, __half* out, cudaStream_t st,
+                        glue::SteerArgs steer = {})
+@@ -1659,8 +1789,10 @@ inline void pf_enqueue(Fab& fab, const Prefill& P, u64 ls0, int nl, int M)
+     rs.mask = P.qo ? 0x4 : 0x5;          // c0, c2 (GR8_PF_OWN=3: c2 only)
+     rs.skip = P.qo ? 0x1 : 0;            // GR8_PF_OWN=3: no collective 0 (nothing publishes it; the owner norms locally)
+     rs.ss = pf_ss(P.f);
+-    for (int p = 0; p < nr; ++p) rs.bytes.push_back((uint32_t)(pf_rows(M, p, nr) * HID * 2));
++    const int rs_rb = pf_rs_e4_on() ? C1_E4_ROW : HID * 2;
++    for (int p = 0; p < nr; ++p) rs.bytes.push_back((uint32_t)(pf_rows(M, p, nr) * rs_rb));
+     const uint32_t mine = (uint32_t)(pf_rows(M, me, nr) * HID * 2);
++    const uint32_t mine_c1 = (uint32_t)(pf_rows(M, me, nr) * (pf_c1_e4_on() ? C1_E4_ROW : HID * 2));
+     for (int i = 0; i < nl; ++i)
+     {
+         const bool c3_pair = pf_c3_pair_only(P, i, nl, M);
+@@ -1668,7 +1800,7 @@ inline void pf_enqueue(Fab& fab, const Prefill& P, u64 ls0, int nl, int M)
+         const uint32_t c3_com = c3_pair ? (uint32_t)(pf_rows(M, me, nr) * pf_c3_common_row(P.ixl[i + 1] != 0)) : 0;
+         const uint32_t c3 = c3_pair ? (uint32_t)(c3_com + 16 + pf_rows(M, me, nr) * (QA * 2))
+                           : (P.own && i < nl - 1 ? (uint32_t)(pf_rows(M, me, nr) * (P.qo ? QO_REC : OWN_REC)) : mine);
+-        std::vector<uint32_t> sizes{0, mine, 0, c3};
++        std::vector<uint32_t> sizes{0, mine_c1, 0, c3};
+         if (i == nl - 1) sizes.push_back(2 * mine);                  // c4: FP32 residual rows
+         else if (P.ownix && P.ixl[i + 1]) sizes.push_back((uint32_t)(pf_rows(M, me, nr) * IX_ROW));   // c4: owner IDs
+         typename Fab::Rs ri = rs;
+@@ -1726,7 +1858,11 @@ inline void pf_mlp_block(Model& m, Prefill& P, int i, int M, cudaStream_t st)
+     bindp::launch_experts(ex, st);
+     if (!P.rc_file.empty() && b.ex.on) pf_rcdump(m, P, i, M, b.ex.cnt, st);
+     pf_mark(6, st);
+-    pf_put(P, 1, M, st);
++    if (P.rs && pf_rs_e4_on() && !b.ex.on) {
++        k_put_rs_e4<<<PF_PUT, 128, 0, st>>>(reinterpret_cast<const uint4*>(P.part[1]), P.f, P.stepp, 2, M, P.tickets + 2);
++    } else {
++        pf_put(P, 1, M, st);
++    }
+     pf_mark(3, st);
+ }
+ // the whole sub-batch of one rank in stream order (real fabric); layer i runs as layer-step ls0 + i
+diff --git a/engine/runtime/qp.cuh b/engine/runtime/qp.cuh
+index aaead92..f1b4d92 100644
+--- a/engine/runtime/qp.cuh
++++ b/engine/runtime/qp.cuh
+@@ -27,16 +27,18 @@ k_pair_add_norm(RsNormArgs a, const __nv_bfloat16* mine, int peer, bool mine_lo)
+         const int col0 = blockIdx.x * glue::RN_COLS + threadIdx.x * 8;
+         const size_t off = (size_t)j * HID + col0;
+         const __nv_bfloat16* other = reinterpret_cast<const __nv_bfloat16*>(rs_slice(a.f, step, a.c, peer, a.loop));
+-        const __nv_bfloat16* lo = mine_lo ? mine : other;
+-        const __nv_bfloat16* hi = mine_lo ? other : mine;
+         float x[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+-        float b[8];
+-        glue::bf16x8_to_f(__ldcv(reinterpret_cast<const uint4*>(lo + off)), b);
+-        #pragma unroll
+-        for (int k = 0; k < 8; ++k) x[k] += b[k];
+-        glue::bf16x8_to_f(__ldcv(reinterpret_cast<const uint4*>(hi + off)), b);
+-        #pragma unroll
+-        for (int k = 0; k < 8; ++k) x[k] += b[k];
++        float bm[8], bo[8];
++        glue::bf16x8_to_f(__ldcv(reinterpret_cast<const uint4*>(mine + off)), bm);
++        if (a.rs_e4) pf_load_rs_e4(rs_slice(a.f, step, a.c, peer, a.loop), j, col0, bo);
++        else glue::bf16x8_to_f(__ldcv(reinterpret_cast<const uint4*>(other + off)), bo);
++        if (mine_lo) {
++            #pragma unroll
++            for (int k = 0; k < 8; ++k) x[k] = bm[k] + bo[k];
++        } else {
++            #pragma unroll
++            for (int k = 0; k < 8; ++k) x[k] = bo[k] + bm[k];
++        }
+         glue::cluster_project(x, a.steer, m, col0);
+         float4* r = reinterpret_cast<float4*>(a.resid + (size_t)m * HID + col0);
+         const float4 r0 = r[0], r1 = r[1];
+@@ -44,8 +46,10 @@ k_pair_add_norm(RsNormArgs a, const __nv_bfloat16* mine, int peer, bool mine_lo)
+         x[4] += r1.x; x[5] += r1.y; x[6] += r1.z; x[7] += r1.w;
+         r[0] = make_float4(x[0], x[1], x[2], x[3]);
+         r[1] = make_float4(x[4], x[5], x[6], x[7]);
+-        __half* ag = reinterpret_cast<__half*>(glue::send_slot(a.f, step, a.c + 1)) + (size_t)j * HID;
+-        glue::cluster_rms_store(x, a.w, a.eps, a.out + (size_t)m * HID, col0, ag);
++        __half* ag = !a.ag_e4 ? reinterpret_cast<__half*>(glue::send_slot(a.f, step, a.c + 1)) + (size_t)j * HID : nullptr;
++        uint4 o_ret;
++        glue::cluster_rms_store(x, a.w, a.eps, a.out + (size_t)m * HID, col0, ag, &o_ret);
++        if (a.ag_e4) pf_store_c1_e4(o_ret, glue::send_slot(a.f, step, a.c + 1), j, col0);
+     }
+     glue::publish(a.f, a.c + 1, g6::coll_seq(step, a.c + 1, a.f.ncoll), a.ticket);
+ }
+@@ -53,12 +57,12 @@ k_pair_add_norm(RsNormArgs a, const __nv_bfloat16* mine, int peer, bool mine_lo)
+ // l mod 4, pair (l mod 4) / 2): its partial is k_pair_add_norm's lo
+ __host__ __device__ inline int pair_lo(int l) { return (l & 3) >> 1; }
+ // grid 1, block 32: peer p's slice of RS collective c for this rank has landed (k_wait_rs for one peer)
+-__global__ void __launch_bounds__(32) k_wait_rs1(g6::FabricDev f, const u64* stepp, int c, int M, bool loop, int p)
++__global__ void __launch_bounds__(32) k_wait_rs1(g6::FabricDev f, const u64* stepp, int c, int M, bool loop, int p, int row_bytes = HID * 2)
+ {
+     if (threadIdx.x != 0) return;
+     const u64 step = *stepp;
+     const u64 seq = g6::coll_seq(step, c, f.ncoll);
+-    const u64* tail = reinterpret_cast<const u64*>(rs_slice(f, step, c, p, loop) + (size_t)pf_rows(M, f.rank, f.nr) * HID * 2);
++    const u64* tail = reinterpret_cast<const u64*>(rs_slice(f, step, c, p, loop) + (size_t)pf_rows(M, f.rank, f.nr) * row_bytes);
+     const long long t0 = clock64();
+     unsigned it = 0;
+     while (glue::ld_acquire_sys(tail) != seq)
+@@ -79,6 +83,33 @@ __global__ void __launch_bounds__(128) k_put_slice(const uint4* src, g6::FabricD
+     for (int i = blockIdx.x * 128 + threadIdx.x; i < n16; i += gridDim.x * 128) dst[i] = src[i];
+     glue::publish(f, c, g6::coll_seq(step, c, f.ncoll), ticket);
+ }
++__global__ void __launch_bounds__(128) k_put_slice_e4(const uint4* src, g6::FabricDev f, const u64* stepp, int c, int p, int n,
++                                                      unsigned* ticket)
++{
++    const u64 step = *stepp;
++    char* dst = glue::send_slot(f, step, c) + p * pf_ss(f);
++    constexpr int R8 = HID / 8;
++    const int n8 = n * R8;
++    for (int i = blockIdx.x * 128 + threadIdx.x; i < n8; i += gridDim.x * 128) {
++        const int j = i / R8, col0 = (i % R8) * 8;
++        float v[8];
++        glue::bf16x8_to_f(src[i], v);
++        float am = 0.f;
++        #pragma unroll
++        for (int k = 0; k < 8; ++k) am = fmaxf(am, fabsf(v[k]));
++        am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 1));
++        am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 2));
++        const float sc = (am > 0.f && isfinite(am)) ? (am / 448.f) : 1.f;
++        const float inv = (am > 0.f && isfinite(am)) ? (448.f / am) : 0.f;
++        char* drow = dst + (size_t)j * C1_E4_ROW;
++        uint2 e8;
++        e8.x = pf_cvt_f4_e4(v[0]*inv, v[1]*inv, v[2]*inv, v[3]*inv);
++        e8.y = pf_cvt_f4_e4(v[4]*inv, v[5]*inv, v[6]*inv, v[7]*inv);
++        *reinterpret_cast<uint2*>(drow + col0) = e8;
++        if ((threadIdx.x & 3) == 0) *reinterpret_cast<float*>(drow + HID + (col0 >> 5) * 4) = sc;
++    }
++    glue::publish(f, c, g6::coll_seq(step, c, f.ncoll), ticket);
++}
+ 
+ // GR8_PF_QP_LAYERS = comma list of model layers and ranges a-b (e.g. "0-20,40"); unset or "all" = every layer below 78.
+ // Per position of `layers` (the model's layer numbers): 1 = pair-owner attention, 0 = OWN=2.
+@@ -366,7 +397,10 @@ inline void pf_attn_block_qp(Model& m, Prefill& P, int i, int M, int context, cu
+         op.osvh = tro ? T.tsvh[1] : nullptr;
+         bindp::launch(op, st);
+     };
+-    auto put = [&] { k_put_slice<<<PF_PUT, 128, 0, st>>>(reinterpret_cast<const uint4*>(P.qp_part), P.f, P.stepp, 0, cp, nc, P.tickets + 0); };
++    auto put = [&] {
++        if (pf_rs_e4_on()) k_put_slice_e4<<<PF_PUT, 128, 0, st>>>(reinterpret_cast<const uint4*>(P.qp_part), P.f, P.stepp, 0, cp, nc, P.tickets + 0);
++        else k_put_slice<<<PF_PUT, 128, 0, st>>>(reinterpret_cast<const uint4*>(P.qp_part), P.f, P.stepp, 0, cp, nc, P.tickets + 0);
++    };
+     const int tc = (nc + 15) / 16;                      // O_r's records start after O_c's tiles (qp_x8 holds (qp_rows + 15) / 16)
+     if (P.qp_early == 0)
+     {
+@@ -413,9 +447,12 @@ inline void pf_qp_norm(Prefill& P, int M, const __nv_bfloat16* w, __half* out, c
+                        glue::SteerArgs steer = {})
+ {
+     const int cp = P.f.rank ^ 2, rows = pf_rows(M, P.f.rank, P.f.nr);
+-    k_wait_rs1<<<1, 32, 0, st>>>(P.f, P.stepp, 0, M, P.loop, cp);
++    const bool rs_e4 = pf_rs_e4_on();
++    k_wait_rs1<<<1, 32, 0, st>>>(P.f, P.stepp, 0, M, P.loop, cp, rs_e4 ? C1_E4_ROW : HID * 2);
+     RsNormArgs a{P.f, P.stepp, 0, M, P.loop, P.resid, w, out, glue::RMS_EPS, P.tickets + 1};
+     a.steer = steer;
++    a.ag_e4 = pf_c1_e4_on();
++    a.rs_e4 = rs_e4;
+     k_pair_add_norm<<<dim3(glue::RN_CL, rows > 0 ? rows : 1), glue::RN_T, 0, st>>>(a, P.qp_mine, cp, (P.f.rank >> 1) == pair_lo(P.qp_pend));
+     P.qp_pend = -1;
+ }

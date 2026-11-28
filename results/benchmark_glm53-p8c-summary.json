@@ -1,0 +1,207 @@
+{
+ "prose": {
+  "runs": 3,
+  "visible_ttft_s": {
+   "median": 0.36149218800710514,
+   "min": 0.35408474801806733,
+   "max": 0.36618045502109453
+  },
+  "generation_tokens_per_s": {
+   "median": 38.433900672105764,
+   "min": 37.775057728678256,
+   "max": 38.633823023571864
+  },
+  "effective_prompt_tokens_per_ttft_s": {
+   "median": 175.09932395290977,
+   "min": 172.04632070373816,
+   "max": 179.81024806744213
+  },
+  "prompt_tokens": {
+   "median": 63,
+   "min": 62,
+   "max": 65
+  },
+  "cached_prompt_tokens": {
+   "median": 0,
+   "min": 0,
+   "max": 0
+  },
+  "completion_tokens": {
+   "median": 512,
+   "min": 512,
+   "max": 512
+  },
+  "reasoning_tokens": {
+   "median": 2,
+   "min": 2,
+   "max": 2
+  },
+  "first_count_reported_runs": 3,
+  "requested_length_hits": 3,
+  "nonzero_cache_runs": 0
+ },
+ "code": {
+  "runs": 3,
+  "visible_ttft_s": {
+   "median": 0.35181037097936496,
+   "min": 0.34835916600422934,
+   "max": 0.3659970100270584
+  },
+  "generation_tokens_per_s": {
+   "median": 44.65325626744279,
+   "min": 42.04312372423959,
+   "max": 52.827145494133504
+  },
+  "effective_prompt_tokens_per_ttft_s": {
+   "median": 163.62422913628166,
+   "min": 153.00671444244827,
+   "max": 167.7039816528336
+  },
+  "prompt_tokens": {
+   "median": 57,
+   "min": 56,
+   "max": 59
+  },
+  "cached_prompt_tokens": {
+   "median": 0,
+   "min": 0,
+   "max": 0
+  },
+  "completion_tokens": {
+   "median": 512,
+   "min": 512,
+   "max": 512
+  },
+  "reasoning_tokens": {
+   "median": 2,
+   "min": 2,
+   "max": 2
+  },
+  "first_count_reported_runs": 3,
+  "requested_length_hits": 3,
+  "nonzero_cache_runs": 0
+ },
+ "prefill-4096": {
+  "runs": 3,
+  "visible_ttft_s": {
+   "median": 2.4548150210175663,
+   "min": 2.425230373046361,
+   "max": 2.5012345740105957
+  },
+  "generation_tokens_per_s": {
+   "median": 48.8636965317441,
+   "min": 46.03396220945063,
+   "max": 50.10174349000964
+  },
+  "effective_prompt_tokens_per_ttft_s": {
+   "median": 1694.628704966781,
+   "min": 1663.578475699726,
+   "max": 1715.3009653159565
+  },
+  "prompt_tokens": {
+   "median": 4160,
+   "min": 4160,
+   "max": 4161
+  },
+  "cached_prompt_tokens": {
+   "median": 0,
+   "min": 0,
+   "max": 0
+  },
+  "completion_tokens": {
+   "median": 16,
+   "min": 16,
+   "max": 16
+  },
+  "reasoning_tokens": {
+   "median": 2,
+   "min": 2,
+   "max": 2
+  },
+  "first_count_reported_runs": 3,
+  "requested_length_hits": 3,
+  "nonzero_cache_runs": 0
+ },
+ "prefill-32768": {
+  "runs": 3,
+  "visible_ttft_s": {
+   "median": 14.512031072052196,
+   "min": 14.47890498698689,
+   "max": 15.003462427994236
+  },
+  "generation_tokens_per_s": {
+   "median": 34.01971163371858,
+   "min": 31.8583529211824,
+   "max": 36.91846052189686
+  },
+  "effective_prompt_tokens_per_ttft_s": {
+   "median": 2271.2878601450566,
+   "min": 2196.95954571778,
+   "max": 2276.6224399998437
+  },
+  "prompt_tokens": {
+   "median": 32962,
+   "min": 32961,
+   "max": 32963
+  },
+  "cached_prompt_tokens": {
+   "median": 0,
+   "min": 0,
+   "max": 0
+  },
+  "completion_tokens": {
+   "median": 16,
+   "min": 16,
+   "max": 16
+  },
+  "reasoning_tokens": {
+   "median": 2,
+   "min": 2,
+   "max": 2
+  },
+  "first_count_reported_runs": 3,
+  "requested_length_hits": 3,
+  "nonzero_cache_runs": 0
+ },
+ "prefill-131072": {
+  "runs": 3,
+  "visible_ttft_s": {
+   "median": 59.17284815304447,
+   "min": 58.54894614400109,
+   "max": 59.349584303970914
+  },
+  "generation_tokens_per_s": {
+   "median": 23.755907576555717,
+   "min": 21.697965857424933,
+   "max": 30.790367329240198
+  },
+  "effective_prompt_tokens_per_ttft_s": {
+   "median": 2225.8688589628655,
+   "min": 2219.2404806984905,
+   "max": 2249.536647099749
+  },
+  "prompt_tokens": {
+   "median": 131711,
+   "min": 131708,
+   "max": 131711
+  },
+  "cached_prompt_tokens": {
+   "median": 0,
+   "min": 0,
+   "max": 0
+  },
+  "completion_tokens": {
+   "median": 16,
+   "min": 16,
+   "max": 16
+  },
+  "reasoning_tokens": {
+   "median": 2,
+   "min": 2,
+   "max": 2
+  },
+  "first_count_reported_runs": 3,
+  "requested_length_hits": 3,
+  "nonzero_cache_runs": 0
+ }
+}

@@ -1,0 +1,206 @@
+{
+  "total": 18,
+  "passed": 15,
+  "all_passed": false,
+  "results": [
+    {
+      "test": "arithmetic",
+      "passed": true,
+      "expected": {
+        "answer": 3973
+      },
+      "actual": {
+        "answer": 3973
+      },
+      "wall_s": 0.432
+    },
+    {
+      "test": "signed",
+      "passed": true,
+      "expected": {
+        "answer": 618
+      },
+      "actual": {
+        "answer": 618
+      },
+      "wall_s": 0.44
+    },
+    {
+      "test": "sort",
+      "passed": true,
+      "expected": {
+        "answer": [
+          -2,
+          -2,
+          0,
+          5,
+          9
+        ]
+      },
+      "actual": {
+        "answer": [
+          -2,
+          -2,
+          0,
+          5,
+          9
+        ]
+      },
+      "wall_s": 0.534
+    },
+    {
+      "test": "code-reasoning",
+      "passed": false,
+      "expected": {
+        "answer": [
+          1,
+          9,
+          25
+        ]
+      },
+      "actual": {
+        "answer": "[1, 9, 25]"
+      },
+      "wall_s": 0.531
+    },
+    {
+      "test": "code-boundary",
+      "passed": false,
+      "expected": {
+        "answer": [
+          9,
+          6,
+          3,
+          0
+        ]
+      },
+      "actual": {
+        "answer": "[9, 6, 3, 0]"
+      },
+      "wall_s": 1.336
+    },
+    {
+      "test": "unicode",
+      "passed": true,
+      "expected": {
+        "answer": "caf\u00e9 \u0394 \u65e5\u672c\u8a9e"
+      },
+      "actual": {
+        "answer": "caf\u00e9 \u0394 \u65e5\u672c\u8a9e"
+      },
+      "wall_s": 0.988
+    },
+    {
+      "test": "instruction",
+      "passed": false,
+      "expected": {
+        "answer": 5
+      },
+      "actual": {
+        "answer": 7
+      },
+      "wall_s": 1.067
+    },
+    {
+      "test": "retrieval-beginning",
+      "passed": true,
+      "expected": {
+        "answer": "ORCHID-7319-LANTERN"
+      },
+      "actual": {
+        "answer": "ORCHID-7319-LANTERN"
+      },
+      "wall_s": 3.42
+    },
+    {
+      "test": "retrieval-middle",
+      "passed": true,
+      "expected": {
+        "answer": "ORCHID-7319-LANTERN"
+      },
+      "actual": {
+        "answer": "ORCHID-7319-LANTERN"
+      },
+      "wall_s": 3.258
+    },
+    {
+      "test": "retrieval-end",
+      "passed": true,
+      "expected": {
+        "answer": "ORCHID-7319-LANTERN"
+      },
+      "actual": {
+        "answer": "ORCHID-7319-LANTERN"
+      },
+      "wall_s": 2.369
+    },
+    {
+      "test": "tool-call",
+      "passed": true,
+      "actual": [
+        {
+          "id": "chatcmpl-tool-2be1aef370324da9b11afdd07c946810",
+          "type": "function",
+          "function": {
+            "name": "lookup_weather",
+            "arguments": "{\"city\": \"Chicago\"}"
+          }
+        }
+      ],
+      "wall_s": 1.312
+    },
+    {
+      "test": "code-levenshtein",
+      "passed": true,
+      "error": null,
+      "wall_s": 3.579
+    },
+    {
+      "test": "code-lru",
+      "passed": true,
+      "error": null,
+      "wall_s": 6.364
+    },
+    {
+      "test": "math-modpow",
+      "passed": true,
+      "expected": "2",
+      "actual": "2",
+      "reasoning_tokens": 22,
+      "wall_s": 0.754
+    },
+    {
+      "test": "math-divisors",
+      "passed": true,
+      "expected": "30",
+      "actual": "30",
+      "reasoning_tokens": 21,
+      "wall_s": 1.022
+    },
+    {
+      "test": "math-comb",
+      "passed": true,
+      "expected": "6",
+      "actual": "6",
+      "reasoning_tokens": 9,
+      "wall_s": 1.366
+    },
+    {
+      "test": "math-aime-style",
+      "passed": true,
+      "expected": "9",
+      "actual": "9",
+      "reasoning_tokens": 21,
+      "wall_s": 1.113
+    },
+    {
+      "test": "retrieval-64k",
+      "passed": true,
+      "prompt_tokens": 60057,
+      "actual": {
+        "answer": "SAPPHIRE-4821-COMPASS"
+      },
+      "wall_s": 25.947
+    }
+  ]
+}
