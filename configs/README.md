@@ -1,4 +1,4 @@
-# configs
+# Configs
 
 - `env.example`: the gr8 launch settings we measured, with addresses and host paths replaced by placeholders.
 - `compose.yaml`: the stock gr8 `v1.5.0` image, pinned by digest, with the patched `g6m4-int4` mounted read-only.
